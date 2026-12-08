@@ -1,0 +1,2457 @@
+#!/usr/bin/env python3
+import base64
+import getpass
+import json
+import os
+import re
+import select
+import socket
+import ssl
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+port = 8006
+
+
+def pickHost():
+    if os.environ.get("PVE_HOST"): return os.environ["PVE_HOST"]
+    for candidate in ("10.111.1.5", "10.111.1.6"):
+        try:
+            socket.create_connection((candidate, port), timeout=3).close()
+            return candidate
+        except OSError:
+            pass
+    return "10.111.1.5"
+
+
+host = pickHost()
+ticketFile = os.path.expanduser("~/.pvecon_ticket")
+errorLogFile = os.path.expanduser("~/.pvecon_errorlog")
+wpmFile = os.path.expanduser("~/.pvecon_wpm")
+escapeByte = b"\x1d"
+failMessage = "some commands failed to set up, you might need to do other machines. (write --errorlog to see error)"
+scrubCommand = "rm -rf /tmp/.pvecon.* /root/.pvecon.* /root/resolv.conf.pvecon 2>/dev/null; for h in /root /home/*; do [ -f \"$h/.bash_history\" ] && sed -i -E '/\\.pvecon|__PVECON/d' \"$h/.bash_history\" 2>/dev/null; done"
+
+shellHelpers = r"""set -e
+dnsChecked=
+resolves() {
+    if command -v host >/dev/null; then timeout 8 host -W 3 mirror.yandex.ru $1 >/dev/null 2>&1; return; fi
+    [ -z "$1" ] && { timeout 8 getent hosts mirror.yandex.ru >/dev/null 2>&1; return; }
+    return 0
+}
+espdDns() { if ping -c 1 -W 2 77.88.8.8 >/dev/null 2>&1; then echo 77.88.8.8; else echo 95.167.167.95; fi; }
+dropTempDns() { trap - EXIT; rm -f /root/resolv.conf.pvecon; }
+ensureDns() {
+    [ -n "$dnsChecked" ] && return 0
+    dnsChecked=1
+    resolves && return 0
+    for server in "$@" 172.16.3.5 95.167.167.95 192.168.100.2 77.88.8.8; do
+        if resolves "$server"; then
+            cp -f /etc/resolv.conf /root/resolv.conf.pvecon
+            trap 'cp -f /root/resolv.conf.pvecon /etc/resolv.conf' EXIT
+            echo "nameserver $server" > /etc/resolv.conf
+            echo "temporary DNS $server"
+            return 0
+        fi
+    done
+    echo 'no DNS server can resolve mirror.yandex.ru (tried the current one and 172.16.3.5, 95.167.167.95, 192.168.100.2, 77.88.8.8)'
+    return 1
+}
+tempDns() { ensureDns "$@"; }
+aptUpdate() { ensureDns; for i in 1 2 3; do apt-get update && return 0; sleep 3; done; return 1; }
+aptInstall() { for i in 1 2 3; do apt-get install -y "$@" && return 0; aptUpdate || true; done; return 1; }
+mountIso() {
+    mkdir -p /mnt/add
+    mountpoint -q /mnt/add && return 0
+    for dev in /dev/sr1 /dev/sr0 /dev/sr2 /dev/sr3; do
+        [ -b $dev ] || continue
+        mount -o ro $dev /mnt/add 2>/dev/null || continue
+        ls /mnt/add | grep -qiE '^(users\.csv|compose\.yaml|import\.sh|playbook|web|docker)$' && return 0
+        umount /mnt/add
+    done
+    echo 'Additional.iso is not in any CD drive (/dev/sr0-3)'
+    return 1
+}
+findCyber() { find /mnt/cb /mnt/add -maxdepth 2 -type f -iname 'cyber*backup*.x86_64' 2>/dev/null | head -1; }
+setHostname() { [ "$(hostname)" = "$1" ] || hostnamectl set-hostname "$1"; }
+setTimezone() { [ "$(timedatectl show -p Timezone --value 2>/dev/null)" = Europe/Moscow ] || timedatectl set-timezone Europe/Moscow; }
+nameOk() { [ "$(hostname)" = "$1" ] && [ "$(timedatectl show -p Timezone --value)" = Europe/Moscow ]; }
+ifaceOption() {
+    mkdir -p "/etc/net/ifaces/$1"
+    ensureLine "/etc/net/ifaces/$1/options" "^#?[[:space:]]*$2=" "$2=$3"
+}
+needIface() { ip link show "$1" >/dev/null 2>&1 || { echo "interface $1 not found:"; ip -br link; exit 1; }; }
+sshSetup() {
+    id sshuser >/dev/null 2>&1 || useradd -u 2027 -G wheel sshuser
+    [ "$(id -u sshuser)" = 2027 ] || usermod -u 2027 sshuser
+    usermod -aG wheel sshuser
+    echo 'sshuser:P@ssw0rd' | chpasswd
+    ensureLine /etc/sudoers.d/sshuser '^sshuser[[:space:]]' 'sshuser ALL=(ALL) NOPASSWD: ALL'
+    chmod 0400 /etc/sudoers.d/sshuser
+    config=/etc/openssh/sshd_config
+    ensureLine $config '^#?[[:space:]]*Port[[:space:]]' 'Port 2027'
+    ensureLine $config '^#?[[:space:]]*AllowUsers[[:space:]]' 'AllowUsers sshuser' '^Port 2027$'
+    ensureLine $config '^#?[[:space:]]*Banner[[:space:]]' 'Banner /etc/openssh/banner' '^AllowUsers sshuser$'
+    ensureLine $config '^#?[[:space:]]*MaxAuthTries[[:space:]]' 'MaxAuthTries 2' '^Banner /etc/openssh/banner$'
+    echo 'Authorized access only' > /etc/openssh/banner
+    ssh-keygen -A
+    sshd -t
+    systemctl enable sshd
+    systemctl restart sshd
+}
+sshOk() {
+    [ "$(id -u sshuser)" = 2027 ] || return 1
+    id -nG sshuser | grep -qw wheel || return 1
+    grep -qx 'sshuser ALL=(ALL) NOPASSWD: ALL' /etc/sudoers.d/sshuser || return 1
+    settings=$(sshd -T 2>/dev/null)
+    echo "$settings" | grep -qx 'port 2027' || return 1
+    echo "$settings" | grep -qix 'allowusers sshuser' || return 1
+    echo "$settings" | grep -qx 'maxauthtries 2' || return 1
+    echo "$settings" | grep -qx 'banner /etc/openssh/banner' || return 1
+    grep -qx 'Authorized access only' /etc/openssh/banner || return 1
+    systemctl is-enabled -q sshd && systemctl is-active -q sshd
+}
+ensureLine() {
+    local file=$1 pattern=$2 text=$3 anchor=$4 n=
+    touch "$file"
+    grep -qxF -- "$text" "$file" && return 0
+    n=$(grep -nE -- "$pattern" "$file" | head -1 | cut -d: -f1)
+    if [ -n "$n" ]; then sed -i "${n}c\\$text" "$file"; return 0; fi
+    [ -n "$anchor" ] && n=$(grep -nE -- "$anchor" "$file" | head -1 | cut -d: -f1)
+    if [ -n "$n" ]; then sed -i "${n}a\\$text" "$file"; return 0; fi
+    [ -s "$file" ] && [ -n "$(tail -c1 "$file")" ] && echo >> "$file"
+    echo "$text" >> "$file"
+}
+iniSet() {
+python3 - "$@" <<'PVECONPY'
+import re, sys
+path, section, line = sys.argv[1:4]
+try:
+    lines = open(path).read().split("\n")
+except FileNotFoundError:
+    lines = []
+if lines and lines[-1] == "": lines.pop()
+def keyOf(text):
+    text = text.strip().lstrip("#;").strip()
+    return re.split(r"[\s=]", text, 1)[0] if text else ""
+key = keyOf(line)
+header = "[%s]" % section
+start = next((i for i, text in enumerate(lines) if text.strip() == header), None)
+if start is None:
+    if lines and lines[-1].strip(): lines.append("")
+    lines += [header, line]
+else:
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
+    active = [i for i in range(start + 1, end) if lines[i].strip() and not lines[i].strip().startswith(("#", ";")) and keyOf(lines[i]) == key]
+    commented = [i for i in range(start + 1, end) if lines[i].strip().startswith(("#", ";")) and keyOf(lines[i]) == key]
+    if active:
+        lines[active[0]] = line
+    elif commented:
+        lines[commented[0]] = line
+    else:
+        last = end
+        while last - 1 > start and not lines[last - 1].strip(): last -= 1
+        lines.insert(last, line)
+open(path, "w").write("\n".join(lines) + "\n")
+PVECONPY
+}
+withSshPass() {
+    local ask=/tmp/.pvecon.askpass rc=0
+    printf '#!/bin/sh\necho %s\n' "'P@ssw0rd'" > $ask
+    chmod 700 $ask
+    SSH_ASKPASS=$ask SSH_ASKPASS_REQUIRE=force DISPLAY=none "$@" || rc=$?
+    rm -f $ask
+    return $rc
+}
+pullFiles() { withSshPass scp -P "$2" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "$1" "$3"; }
+commentPool() { sed -i -E 's/^(pool[[:space:]])/#\1/' /etc/chrony.conf; }
+chronyClient() {
+    test -f /etc/chrony.conf || { echo 'chrony is not installed'; exit 1; }
+    commentPool
+    ensureLine /etc/chrony.conf "^#?[[:space:]]*server[[:space:]]+$(echo "$1" | sed 's/\./\\./g')([[:space:]]|\$)" "server $1 iburst" '^#[[:space:]]*pool[[:space:]]'
+    systemctl enable --now chronyd
+    systemctl restart chronyd
+    for i in $(seq 1 40); do chronyc sources | grep -q "^\^\*.*$1" && { chronyc sources; return 0; }; sleep 1; done
+    chronyc sources
+    echo "not synced with $1: do module 2 on ISP first ($2)"
+    return 1
+}
+chronyClientOk() {
+    grep -q "^server $1 iburst" /etc/chrony.conf && ! grep -q '^pool ' /etc/chrony.conf && systemctl is-enabled -q chronyd && chronyc sources 2>/dev/null | grep -q "^\^\*.*$1"
+}
+"""
+
+ispChronyCheck = r"""grep -qx 'server ntp1.vniiftri.ru iburst minstratum 4' /etc/chrony.conf
+! grep -Eq '^server[[:space:]]+127\.0\.0\.1([[:space:]]|$)' /etc/chrony.conf || exit 1
+grep -qx 'local stratum 5' /etc/chrony.conf
+grep -qx 'allow 0/0' /etc/chrony.conf
+! grep -q '^pool ' /etc/chrony.conf || exit 1
+systemctl is-enabled -q chronyd
+chronyc tracking | grep -Eq '^Stratum +: 5$'
+"""
+
+hqSrvRaidCheck = r"""grep -q '^md0 : active raid0' /proc/mdstat
+grep -q '^ARRAY /dev/md0' /etc/mdadm.conf
+grep -q '^/dev/md0p1[[:space:]]\+/raid[[:space:]]\+ext4' /etc/fstab
+[ "$(findmnt -no SOURCE /raid)" = /dev/md0p1 ]
+"""
+
+hqSrvNfsCheck = r"""! grep -q '77\.88\.8\.8' /etc/bind/options.conf 2>/dev/null || exit 1
+rpm -q nfs-server >/dev/null
+[ "$(stat -c %a /raid/nfs)" = 777 ]
+grep -qF '/raid/nfs 192.168.200.0/28(rw,sync,no_subtree_check,no_root_squash)' /etc/exports
+systemctl is-enabled -q nfs-server
+systemctl is-active -q nfs-server
+exportfs -v | grep -q '/raid/nfs'
+"""
+
+hqSrvWebCheck = r"""systemctl is-enabled -q httpd2
+systemctl is-active -q httpd2
+[ -f /var/www/html/logo.png ]
+[ ! -f /var/www/html/index.html ]
+grep -q '"web"' /var/www/html/index.php
+grep -q '"P@ssw0rd"' /var/www/html/index.php
+grep -q '"webdb"' /var/www/html/index.php
+page=$(curl -s localhost)
+echo "$page" | grep -qi '<title'
+! echo "$page" | grep -qi 'denied' || exit 1
+"""
+
+hqSrvDnsCheck = r"""[ "$(grep -c 'IN SRV .* br-srv' /var/lib/bind/zone/au-team.irpo)" -ge 8 ]
+host -t srv _ldap._tcp.au-team.irpo | grep -q 'has SRV'
+"""
+
+brSrvUsersCheck = r"""[ "$(samba-tool group listmembers hq 2>/dev/null | grep -c '^hquser[1-5]$')" -eq 5 ]
+settings=$(samba-tool domain passwordsettings show)
+echo "$settings" | grep -q 'Minimum password length: 8$'
+echo "$settings" | grep -q 'Account lockout threshold (attempts): 5$'
+echo "$settings" | grep -q 'Maximum password age (days): 0$'
+"""
+
+brSrvDockerCheck = r"""rpm -q docker-engine docker-compose ansible sshpass >/dev/null
+systemctl is-enabled -q docker
+grep -n 'DB_HOST' /root/compose.yaml || true
+grep -Eq "DB_HOST(:[[:space:]]*[\"']?db[\"']?|=db)[[:space:]]*$" /root/compose.yaml
+curl -s localhost:8080 | grep -qi '<title'
+"""
+
+brSrvAnsibleCheck = r"""ansible-galaxy collection list 2>/dev/null | grep -q '^cisco\.ios '
+grep -q '^ansible_network_cli_ssh_type=paramiko' /etc/ansible/hosts
+grep -q '^interpreter_python = auto_silent' /etc/ansible/ansible.cfg
+grep -q '^host_key_checking = False' /etc/ansible/ansible.cfg
+cd /etc/ansible
+output=$(ansible all -m ping 2>&1) || true
+[ "$(echo "$output" | grep -c 'SUCCESS')" -eq 4 ]
+! echo "$output" | grep -qi 'warning' || exit 1
+"""
+
+hqCliSshUserCheck = r"""id -nG sshuser | grep -qw wheel
+grep -qx 'sshuser ALL=(ALL) NOPASSWD: ALL' /etc/sudoers.d/sshuser
+[ "$(stat -c %a /etc/sudoers.d/sshuser)" = 400 ]
+systemctl is-enabled -q sshd
+systemctl is-active -q sshd
+"""
+
+hqCliNfsCheck = r"""grep -qx '192.168.100.2:/raid/nfs /mnt/nfs nfs defaults,_netdev,x-systemd.automount 0 0' /etc/fstab
+timeout 20 ls /mnt/nfs >/dev/null
+findmnt -t nfs,nfs4 /mnt/nfs >/dev/null
+"""
+
+hqCliDomainCheck = r"""id hquser1 >/dev/null
+getent group hq >/dev/null
+! grep -q '^pool AU-TEAM.IRPO' /etc/chrony.conf || exit 1
+[ "$(control sudo)" = public ]
+grep -qx '%hq ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id' /etc/sudoers.d/hq
+[ "$(stat -c %a /etc/sudoers.d/hq)" = 400 ]
+"""
+
+ispChrony = r"""test -f /etc/chrony.conf || { echo 'chrony is not installed'; exit 1; }
+file=/etc/chrony.conf
+commentPool
+ensureLine $file '^#?[[:space:]]*server[[:space:]]+(127\.0\.0\.1|ntp1\.vniiftri\.ru)([[:space:]]|$)' 'server ntp1.vniiftri.ru iburst minstratum 4' '^#[[:space:]]*pool[[:space:]]'
+sed -i -E '/^server[[:space:]]+127\.0\.0\.1([[:space:]]|$)/d' $file
+ensureLine $file '^#?[[:space:]]*hwtimestamp([[:space:]]|$)' 'hwtimestamp *' '^server ntp1\.vniiftri\.ru iburst minstratum 4$'
+ensureLine $file '^#?[[:space:]]*local[[:space:]]+stratum' 'local stratum 5' '^hwtimestamp \*$'
+ensureLine $file '^#?[[:space:]]*allow([[:space:]]|$)' 'allow 0/0' '^local stratum 5$'
+systemctl enable --now chronyd
+systemctl restart chronyd
+for i in $(seq 1 20); do chronyc tracking | grep -Eq '^Stratum +: 5$' && exit 0; sleep 1; done
+echo 'stratum did not become 5:'
+chronyc tracking
+exit 1
+"""
+
+hqSrvRaid = r"""root=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" 2>/dev/null | head -1)
+smallDisks() { lsblk -dbnpo NAME,SIZE,TYPE | awk '$2==1073741824 && $3=="disk" {print $1}' | grep -v "/$root\$"; }
+created=0
+if ! grep -q '^md0 ' /proc/mdstat; then
+    for array in $(awk '/^md[0-9]+ :/ {print $1}' /proc/mdstat); do
+        members=$(mdadm --detail "/dev/$array" 2>/dev/null | awk '/\/dev\/sd/ {print $NF}')
+        for disk in $members; do
+            if smallDisks | grep -qx "$disk"; then
+                umount "/dev/${array}p1" 2>/dev/null || true
+                mdadm --stop "/dev/$array"
+                break
+            fi
+        done
+    done
+    set -- $(for disk in $(smallDisks); do [ "$(lsblk -no NAME "$disk" | wc -l)" = 1 ] && echo "$disk"; done)
+    [ $# -ge 2 ] || { echo 'two free 1G disks not found:'; lsblk; exit 1; }
+    mdadm --zero-superblock "$1" "$2" 2>/dev/null || true
+    wipefs -a "$1" "$2"
+    yes | mdadm --create /dev/md0 --level=0 --raid-devices=2 "$1" "$2"
+    created=1
+fi
+mdadm --detail --scan > /etc/mdadm.conf
+if [ "$created" = 1 ] || [ ! -b /dev/md0p1 ]; then
+    wipefs -a /dev/md0
+    echo ',,L' | sfdisk /dev/md0
+    udevadm settle
+    sleep 2
+    wipefs -a /dev/md0p1
+    mkfs.ext4 -F /dev/md0p1
+fi
+blkid -p -s TYPE -o value /dev/md0p1 | grep -qx ext4 || mkfs.ext4 -F /dev/md0p1
+mkdir -p /raid
+grep -q '^/dev/md0p1' /etc/fstab || echo '/dev/md0p1  /raid  ext4  defaults  0  0' >> /etc/fstab
+systemctl daemon-reload
+if ! mountpoint -q /raid && ! mount /raid; then
+    mkfs.ext4 -F /dev/md0p1
+    mount /raid
+fi
+mountpoint -q /raid
+df -h /raid
+"""
+
+hqSrvNfs = r"""mountpoint -q /raid || { echo '/raid is not mounted'; exit 1; }
+if [ -f /etc/bind/options.conf ] && grep -q '77\.88\.8\.8' /etc/bind/options.conf; then
+    sed -i 's/77\.88\.8\.8/95.167.167.95/' /etc/bind/options.conf
+    systemctl restart bind
+fi
+rpm -q nfs-server >/dev/null 2>&1 || { aptUpdate; aptInstall nfs-server; }
+mkdir -p /raid/nfs
+chmod 777 /raid/nfs
+ensureLine /etc/exports '^/raid/nfs[[:space:]]' '/raid/nfs 192.168.200.0/28(rw,sync,no_subtree_check,no_root_squash)'
+systemctl enable --now nfs-server
+exportfs -ra
+exportfs -v | grep -q '/raid/nfs'
+"""
+
+hqSrvWeb = r"""rpm -q apache2 apache2-mod_php8.2 php8.2-mysqlnd-mysqli mariadb-server >/dev/null 2>&1 || { aptUpdate; aptInstall apache2 apache2-mod_php8.2 php8.2-mysqlnd-mysqli mariadb-server; }
+for unit in mariadb mysqld; do systemctl enable --now "$unit" 2>/dev/null && break; done
+for i in $(seq 1 90); do mariadb -e 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
+mariadb -e 'SELECT 1' >/dev/null || { systemctl --no-pager status mariadb mysqld 2>&1 | tail -20; exit 1; }
+mountIso
+test -f /mnt/add/web/dump.sql || { echo 'Additional.iso is not in /dev/sr1'; exit 1; }
+mariadb -e "CREATE DATABASE IF NOT EXISTS webdb; CREATE USER IF NOT EXISTS 'web'@'localhost' IDENTIFIED BY 'P@ssw0rd'; GRANT ALL PRIVILEGES ON webdb.* TO 'web'@'localhost'; FLUSH PRIVILEGES;"
+mariadb webdb -e 'SHOW TABLES' | grep -q . || mariadb webdb < /mnt/add/web/dump.sql
+cp /mnt/add/web/index.php /mnt/add/web/logo.png /var/www/html/
+rm -f /var/www/html/index.html
+cat > /tmp/.pvecon.sed <<'PVECONEOF'
+s/^([[:space:]]*\$servername[[:space:]]*=[[:space:]]*)["'][^"']*["']/\1"localhost"/
+s/^([[:space:]]*\$username[[:space:]]*=[[:space:]]*)["'][^"']*["']/\1"web"/
+s/^([[:space:]]*\$password[[:space:]]*=[[:space:]]*)["'][^"']*["']/\1"P@ssw0rd"/
+s/^([[:space:]]*\$dbname[[:space:]]*=[[:space:]]*)["'][^"']*["']/\1"webdb"/
+PVECONEOF
+sed -i -E -f /tmp/.pvecon.sed /var/www/html/index.php
+rm -f /tmp/.pvecon.sed
+grep -q '"webdb"' /var/www/html/index.php
+systemctl enable --now httpd2
+systemctl restart httpd2
+page=$(curl -s localhost)
+echo "$page" | grep -qi '<title' || { echo "$page" | head -20; exit 1; }
+if echo "$page" | grep -qi 'denied'; then echo "$page" | head -20; exit 1; fi
+"""
+
+hqSrvDns = r"""zone=/var/lib/bind/zone/au-team.irpo
+test -f "$zone" || { echo "$zone not found"; exit 1; }
+if ! grep -q '^_ldap._tcp ' "$zone"; then
+cat >> "$zone" <<'PVECONEOF'
+_ldap._tcp               IN SRV 0 100 389  br-srv
+_kerberos._tcp           IN SRV 0 100 88   br-srv
+_kerberos._udp           IN SRV 0 100 88   br-srv
+_kpasswd._tcp            IN SRV 0 100 464  br-srv
+_kpasswd._udp            IN SRV 0 100 464  br-srv
+_gc._tcp                 IN SRV 0 100 3268 br-srv
+_ldap._tcp.dc._msdcs     IN SRV 0 100 389  br-srv
+_kerberos._tcp.dc._msdcs IN SRV 0 100 88   br-srv
+PVECONEOF
+fi
+named-checkzone au-team.irpo "$zone"
+systemctl restart bind
+for i in $(seq 1 10); do host -t srv _ldap._tcp.au-team.irpo 2>/dev/null | grep -q 'has SRV' && exit 0; sleep 1; done
+host -t srv _ldap._tcp.au-team.irpo
+exit 1
+"""
+
+brSrvUsers = r"""samba-tool group show hq >/dev/null 2>&1 || samba-tool group add hq
+for i in 1 2 3 4 5; do
+    samba-tool user show hquser$i >/dev/null 2>&1 || samba-tool user add hquser$i 'P@ssw0rd'
+    samba-tool group listmembers hq | grep -qx "hquser$i" || samba-tool group addmembers hq hquser$i
+done
+samba-tool domain passwordsettings set --min-pwd-length=8
+samba-tool domain passwordsettings set --account-lockout-threshold=5
+samba-tool domain passwordsettings set --max-pwd-age=0
+samba-tool user setexpiry administrator --noexpiry
+samba-tool group listmembers hq
+[ "$(samba-tool group listmembers hq | grep -c '^hquser')" -eq 5 ]
+"""
+
+brSrvDocker = r"""tempDns 172.16.3.5
+rpm -q docker-engine docker-compose ansible sshpass >/dev/null 2>&1 || { aptUpdate; aptInstall docker-engine docker-compose ansible sshpass; }
+systemctl enable --now docker
+mountIso
+test -f /mnt/add/compose.yaml || { echo 'Additional.iso is not in /dev/sr1'; exit 1; }
+docker image inspect site:latest >/dev/null 2>&1 || docker load -i /mnt/add/docker/site_latest.tar
+docker image inspect mariadb:10.11 >/dev/null 2>&1 || docker load -i /mnt/add/docker/mariadb_latest.tar
+[ -f /root/compose.yaml ] || cp /mnt/add/compose.yaml /root/
+sed -i -E -e 's/(DB_HOST:[[:space:]]*)["'"'"']?[0-9.]+["'"'"']?[[:space:]]*$/\1"db"/' -e 's/(DB_HOST=)[0-9.]+[[:space:]]*$/\1db/' /root/compose.yaml
+cd /root
+docker compose up -d
+for i in $(seq 1 30); do curl -s localhost:8080 | grep -qi '<title' && exit 0; sleep 2; done
+docker ps
+exit 1
+"""
+
+brSrvAnsible = r"""tempDns 172.16.3.5
+command -v ansible >/dev/null || { aptUpdate; aptInstall ansible sshpass; }
+if ! ansible-galaxy collection list 2>/dev/null | grep -q '^cisco\.ios '; then
+    proxied() { https_proxy=http://10.0.11.52:3128 http_proxy=http://10.0.11.52:3128 ansible-galaxy collection install -c ansible.netcommon cisco.ios; }
+    direct() { ansible-galaxy collection install ansible.netcommon cisco.ios; }
+    if ping -c 2 -W 3 77.88.8.8 >/dev/null 2>&1; then
+        echo 'internet without ESPD: installing directly'
+        direct || proxied
+    else
+        echo 'ESPD internet: installing through the proxy 10.0.11.52:3128'
+        proxied || direct
+    fi
+fi
+mkdir -p /etc/ansible
+iniSet /etc/ansible/hosts 'hq' 'hq-srv ansible_host=192.168.100.2 ansible_port=2027'
+iniSet /etc/ansible/hosts 'hq' 'hq-cli ansible_host=192.168.200.2'
+iniSet /etc/ansible/hosts 'hq:vars' 'ansible_user=sshuser'
+iniSet /etc/ansible/hosts 'hq:vars' 'ansible_password=P@ssw0rd'
+iniSet /etc/ansible/hosts 'routers' 'hq-rtr ansible_host=10.10.10.1'
+iniSet /etc/ansible/hosts 'routers' 'br-rtr ansible_host=172.16.3.1'
+iniSet /etc/ansible/hosts 'routers:vars' 'ansible_user=net_admin'
+iniSet /etc/ansible/hosts 'routers:vars' 'ansible_password=P@ssw0rd'
+iniSet /etc/ansible/hosts 'routers:vars' 'ansible_connection=network_cli'
+iniSet /etc/ansible/hosts 'routers:vars' 'ansible_network_os=ios'
+iniSet /etc/ansible/hosts 'routers:vars' 'ansible_network_cli_ssh_type=paramiko'
+iniSet /etc/ansible/ansible.cfg defaults 'inventory = /etc/ansible/hosts'
+iniSet /etc/ansible/ansible.cfg defaults 'host_key_checking = False'
+iniSet /etc/ansible/ansible.cfg defaults 'interpreter_python = auto_silent'
+cd /etc/ansible
+output=$(ansible all -m ping 2>&1) || true
+echo "$output"
+[ "$(echo "$output" | grep -c 'SUCCESS')" -eq 4 ] || { echo 'not every host answered pong: do module 2 on HQ-RTR, BR-RTR, HQ-SRV and HQ-CLI first'; exit 1; }
+if echo "$output" | grep -qi 'warning'; then exit 1; fi
+"""
+
+hqCliSshUser = r"""id sshuser >/dev/null 2>&1 || useradd -m sshuser
+echo 'sshuser:P@ssw0rd' | chpasswd
+usermod -aG wheel sshuser
+ensureLine /etc/sudoers.d/sshuser '^sshuser[[:space:]]' 'sshuser ALL=(ALL) NOPASSWD: ALL'
+chmod 0400 /etc/sudoers.d/sshuser
+systemctl enable --now sshd
+"""
+
+hqCliNfs = r"""mkdir -p /mnt/nfs
+ensureLine /etc/fstab '^[^#]*[[:space:]]/mnt/nfs[[:space:]]' '192.168.100.2:/raid/nfs /mnt/nfs nfs defaults,_netdev,x-systemd.automount 0 0'
+systemctl daemon-reload
+systemctl restart remote-fs.target
+timeout 30 ls /mnt/nfs >/dev/null || true
+findmnt -t nfs,nfs4 /mnt/nfs || { echo 'NFS from HQ-SRV did not mount: do module 2 on HQ-SRV first'; exit 1; }
+"""
+
+hqCliDomain = r"""host -t srv _ldap._tcp.au-team.irpo >/dev/null 2>&1 || { echo 'SRV records of au-team.irpo not found: do module 2 on HQ-SRV and BR-SRV first'; exit 1; }
+getent passwd hquser1 >/dev/null 2>&1 || system-auth write ad au-team.irpo hq-cli au-team 'administrator' 'P@ssw0rd' || true
+for i in $(seq 1 15); do id hquser1 >/dev/null 2>&1 && break; sleep 2; done
+id hquser1 || { echo 'hquser1 not visible: join failed or BR-SRV users are missing (do module 2 on BR-SRV first)'; exit 1; }
+getent group hq
+sed -i '/^pool AU-TEAM.IRPO/d' /etc/chrony.conf
+systemctl restart chronyd
+control sudo public
+ensureLine /etc/sudoers.d/hq '^%hq[[:space:]]' '%hq ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id'
+chmod 0400 /etc/sudoers.d/*
+visudo -c
+"""
+
+hqCliBrowser = r"""rpm -q yandex-browser-stable >/dev/null 2>&1 && exit 0
+aptUpdate
+aptInstall yandex-browser-stable
+"""
+
+ispNetwork = r"""needIface ens18
+needIface ens19
+needIface ens20
+ifaceOption ens18 TYPE eth
+ifaceOption ens18 BOOTPROTO dhcp
+ifaceOption ens18 DISABLED no
+for iface in ens19 ens20; do
+    ifaceOption $iface TYPE eth
+    ifaceOption $iface BOOTPROTO static
+    ifaceOption $iface DISABLED no
+done
+echo 172.16.1.1/28 > /etc/net/ifaces/ens19/ipv4address
+echo 172.16.2.1/28 > /etc/net/ifaces/ens20/ipv4address
+ensureLine /etc/net/sysctl.conf '^#?[[:space:]]*net\.ipv4\.ip_forward[[:space:]]*=' 'net.ipv4.ip_forward = 1'
+systemctl restart network
+sleep 3
+ip -br a
+"""
+
+ispNetworkCheck = r"""ip -4 -br a show ens19 | grep -q '172\.16\.1\.1/28'
+ip -4 -br a show ens20 | grep -q '172\.16\.2\.1/28'
+ip -4 -br a show ens18 | grep -q '[0-9]\.[0-9]'
+[ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]
+grep -qx 'net.ipv4.ip_forward = 1' /etc/net/sysctl.conf
+"""
+
+ispPackages = r"""setHostname isp
+rpm -q bash-completion tzdata iptables >/dev/null 2>&1 || { aptUpdate; aptInstall bash-completion tzdata iptables; }
+setTimezone
+"""
+
+ispPackagesCheck = r"""nameOk isp
+rpm -q bash-completion tzdata iptables >/dev/null
+"""
+
+ispNat = r"""for net in 172.16.1.0/28 172.16.2.0/28; do
+    iptables -t nat -C POSTROUTING -s $net -o ens18 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s $net -o ens18 -j MASQUERADE
+done
+iptables-save > /etc/sysconfig/iptables
+systemctl enable --now iptables
+"""
+
+ispNatCheck = r"""iptables -t nat -C POSTROUTING -s 172.16.1.0/28 -o ens18 -j MASQUERADE
+iptables -t nat -C POSTROUTING -s 172.16.2.0/28 -o ens18 -j MASQUERADE
+[ "$(grep -c 'MASQUERADE' /etc/sysconfig/iptables)" -ge 2 ]
+systemctl is-enabled -q iptables
+"""
+
+hqSrvName = r"""setHostname hq-srv.au-team.irpo
+setTimezone
+"""
+
+hqSrvNetwork = r"""needIface ens18
+echo 192.168.100.2/27 > /etc/net/ifaces/ens18/ipv4address
+echo 'default via 192.168.100.1' > /etc/net/ifaces/ens18/ipv4route
+systemctl restart network
+sleep 3
+ping -c 3 -W 2 192.168.100.1 || { echo 'gateway 192.168.100.1 does not answer: do module 1 on HQ-RTR first'; exit 1; }
+"""
+
+hqSrvNetworkCheck = r"""ip -4 -br a show ens18 | grep -q '192\.168\.100\.2/27'
+ip route | grep -q '^default via 192\.168\.100\.1'
+"""
+
+hqSrvBind = r"""dns=$(espdDns)
+if ! rpm -q bind bind-utils >/dev/null 2>&1; then
+    ensureDns $dns
+    aptUpdate
+    aptInstall bind bind-utils
+fi
+zones=/var/lib/bind/zone
+localConf=/etc/bind/local.conf
+for zone in au-team.irpo:au-team.irpo 100.168.192.in-addr.arpa:100.168.192.rev 3.16.172.in-addr.arpa:3.16.172.rev; do
+    name=${zone%%:*}
+    file=${zone#*:}
+    grep -q "zone \"$name\"" $localConf || printf 'zone "%s" {\n    type master;\n    file "%s";\n};\n' "$name" "$file" >> $localConf
+done
+serial=$(awk '/;[[:space:]]*serial/ {print $1; exit}' $zones/localdomain)
+[ -n "$serial" ] || serial=2026052500
+newZone() {
+    [ -s "$zones/$1" ] && return 0
+    cat > "$zones/$1" <<PVECONEOF
+\$TTL 1D
+@       IN SOA  au-team.irpo. root.au-team.irpo. (
+                                $serial  ; serial
+                                1D      ; refresh
+                                1H      ; retry
+                                1W      ; expire
+                                3H      ; minimum
+                )
+@       IN NS   au-team.irpo.
+PVECONEOF
+}
+record() { ensureLine "$zones/$1" "^$2[[:space:]]+IN[[:space:]]+$3[[:space:]]+$4([[:space:]]|\$)" "$5"; }
+newZone au-team.irpo
+record au-team.irpo '@' A '192\.168\.100\.2' '@       IN A    192.168.100.2'
+record au-team.irpo hq-srv A '192\.168\.100\.2' 'hq-srv  IN A    192.168.100.2'
+record au-team.irpo br-rtr A '172\.16\.3\.1' 'br-rtr  IN A    172.16.3.1'
+record au-team.irpo br-fw A '172\.16\.3\.2' 'br-fw   IN A    172.16.3.2'
+record au-team.irpo br-fw A '172\.16\.3\.5' 'br-fw   IN A    172.16.3.5'
+record au-team.irpo hq-cli A '192\.168\.200\.2' 'hq-cli  IN A    192.168.200.2'
+record au-team.irpo br-srv A '172\.16\.3\.6' 'br-srv  IN A    172.16.3.6'
+record au-team.irpo docker A '172\.16\.1\.1' 'docker  IN A    172.16.1.1'
+record au-team.irpo web A '172\.16\.2\.1' 'web     IN A    172.16.2.1'
+record au-team.irpo hq-rtr A '192\.168\.100\.1' 'hq-rtr  IN A    192.168.100.1'
+record au-team.irpo hq-rtr A '192\.168\.200\.1' 'hq-rtr  IN A    192.168.200.1'
+record au-team.irpo hq-rtr A '192\.168\.99\.1' 'hq-rtr  IN A    192.168.99.1'
+newZone 100.168.192.rev
+record 100.168.192.rev 2 PTR 'hq-srv\.au-team\.irpo\.' '2       IN PTR  hq-srv.au-team.irpo.'
+newZone 3.16.172.rev
+record 3.16.172.rev 6 PTR 'br-srv\.au-team\.irpo\.' '6       IN PTR  br-srv.au-team.irpo.'
+chown root:named $zones/*
+rm -f /etc/bind/rndc.key
+sed -i -E 's#^([[:space:]]*)(include "/etc/bind/rndc\.(key|conf)";)#\1//\2#' /etc/bind/named.conf
+options=/etc/bind/options.conf
+anchor='^[[:space:]]*options[[:space:]]*\{'
+ensureLine $options '^[[:space:]]*(//)?[[:space:]]*listen-on[[:space:]]*\{' 'listen-on { 192.168.100.2; };' "$anchor"
+ensureLine $options '^[[:space:]]*(//)?[[:space:]]*listen-on-v6[[:space:]]' 'listen-on-v6 { none; };' "$anchor"
+sed -i -E 's#^([[:space:]]*)forward only;#\1//forward only;#' $options
+ensureLine $options '^[[:space:]]*(//)?[[:space:]]*forwarders[[:space:]]*\{' "forwarders { $dns; };" "$anchor"
+ensureLine $options '^[[:space:]]*(//)?[[:space:]]*allow-query[[:space:]]*\{' 'allow-query { any; };' "$anchor"
+ensureLine $options '^[[:space:]]*(//)?[[:space:]]*allow-recursion[[:space:]]*\{' 'allow-recursion { any; };' "$anchor"
+named-checkconf
+named-checkzone au-team.irpo $zones/au-team.irpo
+named-checkzone 100.168.192.in-addr.arpa $zones/100.168.192.rev
+named-checkzone 3.16.172.in-addr.arpa $zones/3.16.172.rev
+systemctl enable --now bind
+resolv=/etc/net/ifaces/ens18/resolv.conf
+ensureLine $resolv '^search[[:space:]]' 'search au-team.irpo'
+ensureLine $resolv '^nameserver[[:space:]]' 'nameserver 192.168.100.2' '^search au-team\.irpo$'
+dropTempDns
+systemctl restart network
+sleep 2
+systemctl restart bind
+sleep 2
+host br-srv
+"""
+
+hqSrvBindCheck = r"""systemctl is-enabled -q bind
+systemctl is-active -q bind
+[ "$(grep -c '^zone "\(au-team\.irpo\|100\.168\.192\.in-addr\.arpa\|3\.16\.172\.in-addr\.arpa\)"' /etc/bind/local.conf)" -eq 3 ]
+host br-srv.au-team.irpo 192.168.100.2 | grep -q '172\.16\.3\.6'
+host hq-rtr.au-team.irpo 192.168.100.2 | grep -q '192\.168\.99\.1'
+host docker.au-team.irpo 192.168.100.2 | grep -q '172\.16\.1\.1'
+host web.au-team.irpo 192.168.100.2 | grep -q '172\.16\.2\.1'
+host 192.168.100.2 192.168.100.2 | grep -q 'hq-srv\.au-team\.irpo'
+host 172.16.3.6 192.168.100.2 | grep -q 'br-srv\.au-team\.irpo'
+grep -qx 'nameserver 192.168.100.2' /etc/net/ifaces/ens18/resolv.conf
+grep -qx 'search au-team.irpo' /etc/net/ifaces/ens18/resolv.conf
+"""
+
+brSrvName = r"""setHostname br-srv.au-team.irpo
+setTimezone
+"""
+
+brSrvNetwork = r"""needIface ens18
+echo 172.16.3.6/30 > /etc/net/ifaces/ens18/ipv4address
+echo 'default via 172.16.3.5' > /etc/net/ifaces/ens18/ipv4route
+resolv=/etc/net/ifaces/ens18/resolv.conf
+ensureLine $resolv '^search[[:space:]]' 'search au-team.irpo'
+ensureLine $resolv '^nameserver[[:space:]]' 'nameserver 192.168.100.2' '^search au-team\.irpo$'
+systemctl restart network
+sleep 3
+ping -c 3 -W 2 172.16.3.5 || { echo 'gateway 172.16.3.5 does not answer: set up BR-FW first (its br-srv interface)'; exit 1; }
+"""
+
+brSrvNetworkCheck = r"""ip -4 -br a show ens18 | grep -q '172\.16\.3\.6/30'
+ip route | grep -q '^default via 172\.16\.3\.5'
+grep -qx 'search au-team.irpo' /etc/net/ifaces/ens18/resolv.conf
+grep -qx 'nameserver 192.168.100.2' /etc/net/ifaces/ens18/resolv.conf
+"""
+
+hqCliNetwork = r"""needIface ens18
+if ! nmcli -t -f NAME con show | grep -qx toRTR; then
+    nmcli -t -f NAME,TYPE con show | awk -F: '$2=="802-3-ethernet" {print $1}' | while read -r name; do nmcli con del "$name"; done
+    nmcli con add type ethernet con-name toRTR ifname ens18 ipv4.method auto
+fi
+nmcli con up toRTR
+for i in $(seq 1 15); do ip -4 -br a show ens18 | grep -q '192\.168\.200\.' && break; sleep 2; done
+ip -4 -br a show ens18 | grep -q '192\.168\.200\.' || { echo 'no address from DHCP: do module 1 on HQ-RTR first'; exit 1; }
+ping -c 3 -W 2 192.168.200.1
+"""
+
+hqCliNetworkCheck = r"""nmcli -t -f NAME con show | grep -qx toRTR
+ip -4 -br a show ens18 | grep -q '192\.168\.200\.'
+ping -c 1 -W 2 192.168.200.1 >/dev/null
+"""
+
+hqCliName = r"""setHostname hq-cli.au-team.irpo
+setTimezone
+"""
+
+brFwManual = "BR-FW is not set up by pvecon, do it by hand: 3,3,4,br-rtr,2,1,2,172.16.3.2/30,1,c,c,9,1,ip route add 0.0.0.0/0 via 172.16.3.1"
+
+hqRtrModule1 = [
+    ("base", ["configure terminal", "hostn hq-rtr", "ip domain-n au-team.irpo", "ntp time utc+3", "end"],
+        ["hostname hq-rtr", "ip domain-name au-team.irpo", "ntp timezone utc+3"]),
+    ("net_admin", ["configure terminal", "user net_admin", "pa P@ssw0rd", "role admin", "ex", "end"], ["username net_admin"]),
+    ("isp port", ["configure terminal", "ip r 0.0.0.0/0 172.16.1.1", "int isp", "ip add 172.16.1.2/28", "ex", "port te0", "service-instance te0/isp", "en un", "co ip int isp", "ex", "ex", "end"],
+        ["ip route 0.0.0.0/0 172.16.1.1", "ip address 172.16.1.2/28", "connect port te0 service-instance te0/isp"]),
+    ("vlans", ["configure terminal", "int vl100", "ip add 192.168.100.1/27", "ex", "int vl200", "ip add 192.168.200.1/28", "ex", "int vl999", "ip add 192.168.99.1/29", "ex",
+        "port te1",
+        "service-instance te1/vl100", "encapsulation dot1q 100 exact", "rewrite pop 1", "connect ip interface vl100", "ex",
+        "service-instance te1/vl200", "encapsulation dot1q 200 exact", "rewrite pop 1", "connect ip interface vl200", "ex",
+        "service-instance te1/vl999", "encapsulation dot1q 999 exact", "rewrite pop 1", "connect ip interface vl999", "ex",
+        "ex", "end"],
+        ["ip address 192.168.100.1/27", "ip address 192.168.200.1/28", "ip address 192.168.99.1/29", "connect port te1 service-instance te1/vl100", "connect port te1 service-instance te1/vl200", "connect port te1 service-instance te1/vl999"]),
+    ("gre tunnel", ["configure terminal", "int tunnel.0", "ip add 10.10.10.1/30", "ip tu 172.16.1.2 172.16.2.2 mo gre", "ex", "end"],
+        ["ip address 10.10.10.1/30", "ip tunnel 172.16.1.2 172.16.2.2 mode gre"]),
+    ("ospf", ["configure terminal", "router ospf 1", "ospf router-id 10.10.10.1", "passive-interface default", "no passive-interface tunnel.0",
+        "network 10.10.10.0/30 area 0", "network 192.168.100.0/27 area 0", "network 192.168.200.0/28 area 0", "network 192.168.99.0/29 area 0", "ex",
+        "int tunnel.0", "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5 P@ssw0rd", "ex", "end"],
+        ["router ospf 1", "ospf router-id 10.10.10.1", "network 10.10.10.0/30 area 0", "network 192.168.100.0/27 area 0", "network 192.168.200.0/28 area 0", "network 192.168.99.0/29 area 0",
+        "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5"]),
+    ("nat", ["configure terminal", "int isp", "ip n o", "int vl100", "ip n i", "int vl200", "ip n i", "int vl999", "ip nat i", "ex",
+        "ip nat p VLAN100 192.168.100.1-192.168.100.30", "ip nat p VLAN200 192.168.200.1-192.168.200.14", "ip nat p VLAN999 192.168.99.1-192.168.99.6",
+        "ip nat so d i p VLAN100 o i isp", "ip nat so d i p VLAN200 o i isp", "ip nat so d i p VLAN999 o i isp", "end"],
+        ["ip nat outside", "ip nat inside",
+        "ip nat pool VLAN100 192.168.100.1-192.168.100.30", "ip nat pool VLAN200 192.168.200.1-192.168.200.14", "ip nat pool VLAN999 192.168.99.1-192.168.99.6",
+        "ip nat source dynamic inside-to-outside pool VLAN100 overload interface isp", "ip nat source dynamic inside-to-outside pool VLAN200 overload interface isp", "ip nat source dynamic inside-to-outside pool VLAN999 overload interface isp"]),
+    ("dhcp", ["configure terminal", "ip po VLAN200 1", "ra 192.168.200.2-192.168.200.14", "ex", "ex",
+        "dhcp-s 1", "mask 28", "po VLAN200 1", "ga 192.168.200.1", "dns 192.168.100.2", "domain-n au-team.irpo", "ex", "exit",
+        "int vl200", "dhcp-server 1", "ex", "end"],
+        ["dhcp-server 1", "192.168.200.2-192.168.200.14"]),
+    ("write memory", ["write memory"], None),
+]
+
+brRtrModule1 = [
+    ("base", ["configure terminal", "hostname br-rtr", "ip domain-name au-team.irpo", "ntp timezone utc+3", "end"],
+        ["hostname br-rtr", "ip domain-name au-team.irpo", "ntp timezone utc+3"]),
+    ("net_admin", ["configure terminal", "username net_admin", "password P@ssw0rd", "role admin", "exit", "end"], ["username net_admin"]),
+    ("isp port", ["configure terminal", "ip route 0.0.0.0/0 172.16.2.1", "int isp", "ip address 172.16.2.2/28", "exit", "port te0", "service-instance te0/isp", "encapsulation untagged", "connect ip interface isp", "exit", "exit", "end"],
+        ["ip route 0.0.0.0/0 172.16.2.1", "ip address 172.16.2.2/28", "connect port te0 service-instance te0/isp"]),
+    ("fw port", ["configure terminal", "int fw", "ip address 172.16.3.1/30", "exit", "port te1", "service-instance te1/fw", "encapsulation untagged", "connect ip interface fw", "exit", "exit", "end"],
+        ["ip address 172.16.3.1/30", "connect port te1 service-instance te1/fw"]),
+    ("gre tunnel", ["configure terminal", "int tunnel.0", "ip address 10.10.10.2/30", "ip tunnel 172.16.2.2 172.16.1.2 mode gre", "exit", "end"],
+        ["ip address 10.10.10.2/30", "ip tunnel 172.16.2.2 172.16.1.2 mode gre"]),
+    ("ospf", ["configure terminal", "router ospf 1", "ospf router-id 10.10.10.2", "passive-interface isp", "network 172.16.3.0/30 area 0", "network 10.10.10.0/30 area 0", "exit",
+        "int tunnel.0", "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5 P@ssw0rd", "exit", "end"],
+        ["router ospf 1", "ospf router-id 10.10.10.2", "passive-interface isp", "network 172.16.3.0/30 area 0", "network 10.10.10.0/30 area 0",
+        "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5"]),
+    ("nat", ["configure terminal", "int isp", "ip nat outside", "int fw", "ip nat inside", "exit", "ip nat pool FW 172.16.3.1-172.16.3.6", "ip nat source dynamic inside-to-outside pool FW overload interface isp", "end"],
+        ["ip nat outside", "ip nat inside", "ip nat pool FW 172.16.3.1-172.16.3.6", "ip nat source dynamic inside-to-outside pool FW overload interface isp"]),
+    ("write memory", ["write memory"], None),
+]
+
+hiddenRouterLines = ["username net_admin"]
+
+
+def inConfig(text, config):
+    if text.startswith("="): return text[1:] in (line.strip() for line in config.split("\n"))
+    return text in config
+
+
+def missingInConfig(expected, config):
+    return [text.lstrip("=") for text in expected if not inConfig(text, config) and text not in hiddenRouterLines]
+
+ispChronyHistory = ["vim /etc/chrony.conf", "systemctl enable --now chronyd", "systemctl restart chronyd", "chronyc sources", "chronyc tracking"]
+hqSrvRaidHistory = ["lsblk", "mdadm --create /dev/md0 --level=0 --raid-devices=2 /dev/sda /dev/sdb", "mdadm --detail --scan > /etc/mdadm.conf", "cat /proc/mdstat", "fdisk /dev/md0", "mkfs.ext4 /dev/md0p1", "mkdir /raid", "echo '/dev/md0p1  /raid  ext4  defaults  0  0' >> /etc/fstab", "systemctl daemon-reload", "mount -a", "df -h /raid"]
+hqSrvNfsHistory = ["sed -i 's/77.88.8.8/95.167.167.95/' /etc/bind/options.conf", "systemctl restart bind", "apt-get update", "apt-get install -y nfs-server", "mkdir -p /raid/nfs", "chmod 777 /raid/nfs", "vim /etc/exports", "systemctl enable --now nfs-server", "exportfs -ra", "exportfs -v"]
+hqSrvWebHistory = ["apt-get install -y apache2 apache2-mod_php8.2 php8.2-mysqlnd-mysqli mariadb-server", "systemctl enable --now mariadb", "mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "ls /mnt/add/web", "mariadb webdb < /mnt/add/web/dump.sql", "cp /mnt/add/web/index.php /mnt/add/web/logo.png /var/www/html/", "rm -f /var/www/html/index.html", "vim /var/www/html/index.php", "systemctl enable --now httpd2", "systemctl restart httpd2", "curl -s localhost | grep title"]
+hqSrvDnsHistory = ["vim /var/lib/bind/zone/au-team.irpo", "named-checkzone au-team.irpo /var/lib/bind/zone/au-team.irpo", "systemctl restart bind", "host -t srv _ldap._tcp.au-team.irpo"]
+hqSrvNtpHistory = ["vim /etc/chrony.conf", "systemctl enable --now chronyd", "systemctl restart chronyd", "chronyc sources"]
+brSrvUsersHistory = ["samba-tool group add hq", "for i in {1..5}; do samba-tool user add hquser$i P@ssw0rd; samba-tool group addmembers hq hquser$i; done", "samba-tool domain passwordsettings set --min-pwd-length=8", "samba-tool domain passwordsettings set --account-lockout-threshold=5", "samba-tool domain passwordsettings set --max-pwd-age=0", "samba-tool user setexpiry administrator --noexpiry", "samba-tool domain passwordsettings show", "samba-tool group listmembers hq"]
+brSrvNtpHistory = ["vim /etc/chrony.conf", "systemctl enable --now chronyd", "systemctl restart chronyd", "chronyc sources"]
+brSrvDockerHistory = ["cp /etc/resolv.conf /root/resolv.conf.bak", "echo 'nameserver 172.16.3.5' > /etc/resolv.conf", "apt-get update", "apt-get install -y docker-engine docker-compose ansible sshpass", "systemctl enable --now docker", "mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "docker load -i /mnt/add/docker/site_latest.tar", "docker load -i /mnt/add/docker/mariadb_latest.tar", "docker images", "cp /mnt/add/compose.yaml /root/", "vim /root/compose.yaml", "cd /root", "docker compose up -d", "docker ps", "curl -s localhost:8080 | grep title"]
+brSrvAnsibleHistory = ["export https_proxy=http://10.0.11.52:3128 http_proxy=http://10.0.11.52:3128", "ansible-galaxy collection install -c ansible.netcommon cisco.ios", "unset https_proxy http_proxy", "vim /etc/ansible/hosts", "vim /etc/ansible/ansible.cfg", "cd /etc/ansible", "ansible all -m ping", "\\cp -f /root/resolv.conf.bak /etc/resolv.conf"]
+hqCliSshHistory = ["useradd -m sshuser", "echo 'sshuser:P@ssw0rd' | chpasswd", "usermod -aG wheel sshuser", "echo 'sshuser ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/sshuser", "chmod 0400 /etc/sudoers.d/sshuser", "systemctl enable --now sshd"]
+hqCliNtpHistory = ["vim /etc/chrony.conf", "systemctl restart chronyd", "chronyc sources"]
+hqCliNfsHistory = ["mkdir -p /mnt/nfs", "vim /etc/fstab", "systemctl daemon-reload", "systemctl restart remote-fs.target", "ls /mnt/nfs", "df -h /mnt/nfs"]
+hqCliDomainHistory = ["host -t srv _ldap._tcp.au-team.irpo", "system-auth write ad au-team.irpo hq-cli au-team 'administrator' 'P@ssw0rd'", "id hquser1", "getent group hq", "sed -i '/^pool AU-TEAM.IRPO/d' /etc/chrony.conf", "systemctl restart chronyd", "control sudo public", "vim /etc/sudoers.d/hq", "chmod 0400 /etc/sudoers.d/hq", "visudo -c", "sudo -l -U hquser1"]
+hqCliBrowserHistory = ["apt-get update", "apt-get install -y yandex-browser-stable"]
+
+brSrvImportCheck = r"""mountIso
+csv=$(ls /mnt/add/[Uu]sers.csv 2>/dev/null | head -1)
+[ -n "$csv" ] || { echo 'users.csv is not on Additional.iso (/dev/sr1)'; exit 1; }
+rows=$(tail -n +2 "$csv" | grep -c '[^[:space:]]')
+users=$(samba-tool user list | wc -l)
+echo "csv rows: $rows, domain users: $users"
+[ "$users" -ge $((rows + 3)) ]
+"""
+
+brSrvImport = r"""mountIso
+csv=$(ls /mnt/add/[Uu]sers.csv 2>/dev/null | head -1)
+[ -n "$csv" ] || { echo 'users.csv is not on Additional.iso (/dev/sr1)'; ls /mnt/add; exit 1; }
+cd /root
+if [ -f /mnt/add/import.sh ]; then
+    cp -f /mnt/add/import.sh "$csv" /root/
+    file=/root/$(basename "$csv")
+    [ -n "$(tail -c1 "$file")" ] && echo '' >> "$file"
+    bash import.sh "$file" 2>&1 | tail -3
+else
+    [ -s /root/import.sh ] || cat > /root/import.sh <<'PVECONEOF'
+#!/bin/bash
+tail -n +2 /mnt/add/[Uu]sers.csv | tr -d '\r ' | cut -d';' -f1,2,10 |
+while IFS=';' read f l p || [ -n "$f" ]; do
+  samba-tool user add "$f.$l" "$p"
+done
+PVECONEOF
+    bash /root/import.sh 2>&1 | tail -3
+fi
+samba-tool user list | wc -l
+"""
+
+brSrvInventoryCheck = r"""ls /etc/ansible/PC-INFO/*.yml
+grep -rqs '192\.168\.100\.2' /etc/ansible/PC-INFO/
+grep -rqs '192\.168\.200\.' /etc/ansible/PC-INFO/
+"""
+
+brSrvInventory = r"""mountIso
+book=/etc/ansible/get_hostname_address.yml
+mkdir -p /etc/ansible
+if [ ! -s $book ]; then
+    if grep -qs 'PC-INFO' /mnt/add/playbook/get_hostname_address.yml; then
+        cp /mnt/add/playbook/get_hostname_address.yml $book
+    else
+        cat > $book <<'PVECONEOF'
+- name: inventory
+  hosts: hq-srv,hq-cli
+  gather_facts: true
+  tasks:
+    - name: create PC-INFO
+      file:
+        path: /etc/ansible/PC-INFO
+        state: directory
+      delegate_to: localhost
+      run_once: true
+
+    - name: get host info
+      copy:
+        dest: /etc/ansible/PC-INFO/{{ ansible_facts.hostname }}.yml
+        content: |
+          Hostname: {{ ansible_facts.hostname }}
+          IP_Address: {{ ansible_facts.default_ipv4.address }}
+      delegate_to: localhost
+PVECONEOF
+    fi
+fi
+cd /etc/ansible
+ansible-playbook get_hostname_address.yml || { echo 'playbook failed: do module 2 on BR-SRV (ansible), HQ-SRV and HQ-CLI (sshuser) first'; exit 1; }
+ls PC-INFO
+"""
+
+ispProxyCheck = r"""rpm -q nginx >/dev/null
+htpasswd -vb /etc/nginx/.htpasswd WEB 'P@ssw0rd'
+conf=/etc/nginx/sites-enabled.d/proxy.conf
+grep -q 'server_name web.au-team.irpo;' $conf
+grep -q 'server_name docker.au-team.irpo;' $conf
+grep -q 'proxy_pass http://172.16.1.2:8080;' $conf
+grep -q 'proxy_pass http://172.16.2.2:8080;' $conf
+grep -q 'auth_basic_user_file /etc/nginx/.htpasswd;' $conf
+nginx -t
+systemctl is-enabled -q nginx
+systemctl is-active -q nginx
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: web.au-team.irpo' http://127.0.0.1/)
+[ "$code" = 401 ] || [ "$code" = 301 ]
+"""
+
+ispProxy = r"""rpm -q nginx apache2-htpasswd >/dev/null 2>&1 || { aptUpdate; aptInstall nginx apache2-htpasswd; }
+htpasswd -vb /etc/nginx/.htpasswd WEB 'P@ssw0rd' >/dev/null 2>&1 || htpasswd -bc /etc/nginx/.htpasswd WEB 'P@ssw0rd'
+mkdir -p /etc/nginx/sites-enabled.d
+conf=/etc/nginx/sites-enabled.d/proxy.conf
+[ -s $conf ] || cat > $conf <<'PVECONEOF'
+server {
+    listen 80;
+    server_name web.au-team.irpo;
+    location / {
+        proxy_pass http://172.16.1.2:8080;
+        proxy_set_header Host $host;
+        auth_basic "Restricted";
+        auth_basic_user_file /etc/nginx/.htpasswd;
+    }
+}
+server {
+    listen 80;
+    server_name docker.au-team.irpo;
+    location / {
+        proxy_pass http://172.16.2.2:8080;
+        proxy_set_header Host $host;
+    }
+}
+PVECONEOF
+nginx -t
+systemctl enable --now nginx
+systemctl restart nginx
+"""
+
+ispHttpsCheck = r"""for f in ca.crt site.crt site.key; do [ -s /etc/nginx/ssl/$f ]; done
+conf=/etc/nginx/sites-enabled.d/proxy.conf
+grep -qF 'return 301 https://$host$request_uri;' $conf
+[ "$(grep -c 'listen 443 ssl;' $conf)" -ge 2 ]
+[ "$(grep -c 'ssl_certificate /etc/nginx/ssl/site.crt;' $conf)" -ge 2 ]
+nginx -t
+systemctl is-active -q nginx
+tls="--cacert /etc/nginx/ssl/ca.crt --resolve web.au-team.irpo:443:127.0.0.1 --resolve docker.au-team.irpo:443:127.0.0.1"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: web.au-team.irpo' http://127.0.0.1/)" = 301 ]
+[ "$(curl -s $tls -o /dev/null -w '%{http_code}' https://web.au-team.irpo/)" = 401 ]
+[ "$(curl -s $tls -u 'WEB:P@ssw0rd' -o /dev/null -w '%{http_code}' https://web.au-team.irpo/)" = 200 ]
+[ "$(curl -s $tls -o /dev/null -w '%{http_code}' https://docker.au-team.irpo/)" = 200 ]
+"""
+
+ispHttps = r"""mkdir -p /etc/nginx/ssl
+pullFiles 'sshuser@172.16.1.2:/home/sshuser/ssl/*' 2027 /etc/nginx/ssl/ || { echo 'cannot copy the certificates from HQ-SRV /home/sshuser/ssl: do module 3 on HQ-SRV first (and module 2 on HQ-RTR for the 2027 forward)'; exit 1; }
+ls /etc/nginx/ssl
+cat > /etc/nginx/sites-enabled.d/proxy.conf <<'PVECONEOF'
+server {
+    listen 80;
+    server_name web.au-team.irpo docker.au-team.irpo;
+    return 301 https://$host$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name web.au-team.irpo;
+    ssl_certificate /etc/nginx/ssl/site.crt;
+    ssl_certificate_key /etc/nginx/ssl/site.key;
+    location / {
+        proxy_pass http://172.16.1.2:8080;
+        proxy_set_header Host $host;
+        auth_basic "Restricted";
+        auth_basic_user_file /etc/nginx/.htpasswd;
+    }
+}
+server {
+    listen 443 ssl;
+    server_name docker.au-team.irpo;
+    ssl_certificate /etc/nginx/ssl/site.crt;
+    ssl_certificate_key /etc/nginx/ssl/site.key;
+    location / {
+        proxy_pass http://172.16.2.2:8080;
+        proxy_set_header Host $host;
+    }
+}
+PVECONEOF
+nginx -t
+systemctl restart nginx
+"""
+
+hqSrvCaCheck = r"""cd /etc/pki/ca
+openssl verify -CAfile ca.crt site.crt
+openssl x509 -in site.crt -noout -ext subjectAltName | grep -q 'DNS:web\.au-team\.irpo'
+openssl x509 -in site.crt -noout -ext subjectAltName | grep -q 'DNS:docker\.au-team\.irpo'
+days() { echo $(( ($(date -d "$(openssl x509 -in $1 -noout -enddate | cut -d= -f2)" +%s) - $(date -d "$(openssl x509 -in $1 -noout -startdate | cut -d= -f2)" +%s)) / 86400 )); }
+[ "$(days ca.crt)" = 30 ]
+[ "$(days site.crt)" = 30 ]
+openssl x509 -in site.crt -noout -checkend 0
+for f in ca.crt site.crt site.key; do cmp -s $f /home/sshuser/ssl/$f; done
+[ "$(stat -c %U /home/sshuser/ssl/site.key)" = sshuser ]
+"""
+
+hqSrvCa = r"""command -v openssl >/dev/null || { aptUpdate; aptInstall openssl; }
+mkdir -p /etc/pki/ca
+cd /etc/pki/ca
+if ! { [ -s ca.key ] && [ -s ca.crt ] && openssl x509 -in ca.crt -noout -checkend 86400 >/dev/null; }; then
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 30 -subj "/CN=AU-TEAM CA"
+    rm -f site.crt
+fi
+if ! { [ -s site.key ] && [ -s site.crt ] && openssl verify -CAfile ca.crt site.crt >/dev/null 2>&1 && openssl x509 -in site.crt -noout -checkend 86400 >/dev/null; }; then
+    openssl req -newkey rsa:2048 -nodes -keyout site.key -out site.csr -subj "/CN=web.au-team.irpo"
+    echo "subjectAltName=DNS:web.au-team.irpo,DNS:docker.au-team.irpo" > san.ext
+    openssl x509 -req -in site.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile san.ext -out site.crt
+fi
+openssl verify -CAfile ca.crt site.crt
+mkdir -p /home/sshuser/ssl
+cp -f ca.crt site.crt site.key /home/sshuser/ssl/
+chown -R sshuser /home/sshuser/ssl
+"""
+
+hqSrvAtopCheck = r"""grep -qx 'LOGINTERVAL=420' /etc/default/atop
+systemctl is-enabled -q atop
+ps -eo args | grep -Eq '^(/usr/bin/)?atop .* 420$'
+"""
+
+hqSrvAtop = r"""rpm -q atop >/dev/null 2>&1 || { aptUpdate; aptInstall atop; }
+ensureLine /etc/default/atop '^#?[[:space:]]*LOGINTERVAL=' 'LOGINTERVAL=420'
+systemctl enable --now atop
+systemctl restart atop
+sleep 2
+ps -eo args | grep '[a]top'
+"""
+
+hqSrvCupsCheck = r"""systemctl is-enabled -q cups
+lpstat -d | grep -q 'Cups-PDF'
+cupsctl | grep -qx '_remote_any=1'
+cupsctl | grep -qx '_share_printers=1'
+lpoptions -p Cups-PDF | grep -q 'printer-is-shared=true'
+"""
+
+hqSrvCups = r"""rpm -q cups cups-pdf >/dev/null 2>&1 || { aptUpdate; aptInstall cups cups-pdf; }
+systemctl enable --now cups
+for i in $(seq 1 20); do lpstat -p Cups-PDF >/dev/null 2>&1 && break; sleep 1; done
+lpstat -p Cups-PDF >/dev/null 2>&1 || { systemctl restart cups; sleep 5; }
+lpstat -p Cups-PDF || { echo 'printer Cups-PDF was not created by cups-pdf'; lpstat -a || true; exit 1; }
+cupsctl --remote-any --share-printers
+lpadmin -p Cups-PDF -o printer-is-shared=true
+lpadmin -d Cups-PDF
+systemctl restart cups
+for i in $(seq 1 20); do lpstat -d 2>/dev/null | grep -q Cups-PDF && break; sleep 1; done
+lpstat -p -d
+"""
+
+hqSrvFail2banCheck = r"""rpm -q fail2ban python3-module-systemd iptables >/dev/null
+systemctl is-enabled -q fail2ban
+fail2ban-client status sshd >/dev/null
+[ "$(fail2ban-client get sshd maxretry)" = 3 ]
+[ "$(fail2ban-client get sshd bantime)" = 60 ]
+[ "$(fail2ban-client get sshd findtime)" = 600 ]
+grep -Eq '^port[[:space:]]*=[[:space:]]*2027$' /etc/fail2ban/jail.d/sshd.local
+"""
+
+hqSrvFail2ban = r"""rpm -q fail2ban python3-module-systemd iptables >/dev/null 2>&1 || { aptUpdate; aptInstall fail2ban python3-module-systemd iptables; }
+jail=/etc/fail2ban/jail.d/sshd.local
+for line in 'enabled = true' 'port = 2027' 'filter = sshd' 'backend = systemd' 'maxretry = 3' 'bantime = 60' 'findtime = 600'; do
+    iniSet $jail sshd "$line"
+done
+systemctl enable --now fail2ban
+systemctl restart fail2ban
+for i in $(seq 1 30); do fail2ban-client status sshd >/dev/null 2>&1 && break; sleep 1; done
+fail2ban-client status sshd
+"""
+
+hqSrvCyberCheck = r"""systemctl is-active -q acronis_ams
+id irpoadmin >/dev/null
+grep -qx irpoadmin /etc/security/acronisagent.conf
+code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9877/)
+[ "$code" = 200 ] || [ "$code" = 302 ]
+"""
+
+hqSrvCyber = r"""mountIso || true
+installer=$(findCyber)
+if [ -z "$installer" ]; then
+    mkdir -p /mnt/cb
+    mountpoint -q /mnt/cb && umount /mnt/cb
+    for dev in /dev/sr0 /dev/sr1 /dev/sr2 /dev/sr3; do
+        [ -b $dev ] || continue
+        mount -o ro $dev /mnt/cb 2>/dev/null || continue
+        installer=$(findCyber)
+        [ -n "$installer" ] && break
+        umount /mnt/cb
+    done
+fi
+if ! systemctl cat acronis_ams >/dev/null 2>&1; then
+    [ -n "$installer" ] || { echo 'no Cyber Backup installer on any CD of HQ-SRV (attach the Cyber Backup ISO):'; lsblk -o NAME,SIZE,LABEL; exit 1; }
+    bash "$installer" -a -i AcronisCentralizedManagementServer,BackupAndRecoveryAgent --language=ru 2>&1 | tail -15 || true
+    systemctl cat acronis_ams >/dev/null 2>&1 || { echo 'Cyber Backup management server did not install'; exit 1; }
+fi
+id irpoadmin >/dev/null 2>&1 || useradd irpoadmin
+echo 'irpoadmin:P@ssw0rd' | chpasswd
+if ! grep -qx irpoadmin /etc/security/acronisagent.conf; then
+    ensureLine /etc/security/acronisagent.conf '^irpoadmin$' 'irpoadmin'
+    systemctl restart acronis_ams acronis_asm
+fi
+for i in $(seq 1 120); do curl -s -o /dev/null http://localhost:9877/ && exit 0; sleep 2; done
+echo 'web console http://localhost:9877 does not answer'
+exit 1
+"""
+
+hqCliCaCheck = r"""cmp -s /root/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+trust list | grep -q 'AU-TEAM CA'
+result=$(curl -s -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://docker.au-team.irpo/ || true)
+[ "$result" = '200 0' ] || { echo "https://docker.au-team.irpo gave '$result': do module 3 on ISP first"; exit 1; }
+"""
+
+hqCliCa = r"""pullFiles 'sshuser@192.168.100.2:/home/sshuser/ssl/ca.crt' 2027 /root/ || { echo 'cannot copy ca.crt from HQ-SRV: do module 3 on HQ-SRV first'; exit 1; }
+cp -f /root/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+update-ca-trust
+curl -s -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://docker.au-team.irpo/ || true
+"""
+
+hqCliCupsCheck = r"""systemctl is-enabled -q cups
+lpstat -d | grep -q 'Cups-PDF'
+lpstat -v Cups-PDF | grep -q 'ipp://hq-srv.au-team.irpo:631/printers/Cups-PDF'
+"""
+
+hqCliCups = r"""rpm -q cups >/dev/null 2>&1 || { aptUpdate; aptInstall cups; }
+systemctl enable --now cups
+lpadmin -p Cups-PDF -E -m everywhere -v ipp://hq-srv.au-team.irpo:631/printers/Cups-PDF || { echo 'printer on HQ-SRV is not reachable: do module 3 on HQ-SRV first'; exit 1; }
+lpadmin -d Cups-PDF
+lpstat -p -d
+echo test | lp
+"""
+
+hqCliCyberCheck = r"""systemctl is-active -q acronis_mms
+systemctl list-unit-files --no-legend 'acronis*' | grep -qE 'asn|storageserver'
+[ -d /backup ]
+grep -qs '<address>192.168.100.2<' /var/lib/Acronis/BackupAndRecovery/MMS/user.config
+grep -qs '<address>192.168.100.2<' /var/lib/Acronis/BackupAndRecovery/ASN/user.config
+"""
+
+hqCliCyber = r"""mkdir -p /backup
+if ! systemctl cat acronis_mms >/dev/null 2>&1; then
+    cd /root
+    installer=$(ls /root/[Cc]yber*[Bb]ackup*.x86_64 2>/dev/null | head -1)
+    if [ -z "$installer" ]; then
+        rm -rf /root/.pvecon.cb
+        mkdir -p /root/.pvecon.cb
+        remote=$(withSshPass ssh -p 2027 -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 sshuser@192.168.100.2 "find /mnt/cb /mnt/add -maxdepth 2 -type f -iname 'cyber*backup*.x86_64' 2>/dev/null | head -1" 2>/dev/null || true)
+        [ -n "$remote" ] || { echo 'no Cyber Backup installer in /mnt/cb or /mnt/add of HQ-SRV: run module 3 on HQ-SRV (it mounts the CD again)'; exit 1; }
+        pullFiles "sshuser@192.168.100.2:$remote" 2027 /root/.pvecon.cb/ || { echo "cannot copy $remote from HQ-SRV"; exit 1; }
+        mv /root/.pvecon.cb/* /root/
+        rm -rf /root/.pvecon.cb
+        installer=$(ls /root/[Cc]yber*[Bb]ackup*.x86_64 | head -1)
+    fi
+    bash "$installer" -a -i BackupAndRecoveryAgent,StorageServer --skip-registration --language=ru 2>&1 | tail -15 || true
+    systemctl cat acronis_mms >/dev/null 2>&1 || { echo 'Cyber Backup agent did not install'; exit 1; }
+fi
+registered() { grep -qs '<address>192.168.100.2<' /var/lib/Acronis/BackupAndRecovery/$1/user.config; }
+options=/tmp/.pvecon.cbopt
+failed=
+for service in mms asn; do
+    registered ${service^^} && continue
+    [ -f $options ] || (umask 077; printf '%s\n' '--password=@@HQSRV_ROOT@@' > $options)
+    rc=0
+    output=$(/usr/lib/Acronis/RegisterAgentTool/RegisterAgent -o register -t on-premise -a 192.168.100.2 -s $service -u root -f $options 2>&1) || rc=$?
+    if [ $rc -ne 0 ] || echo "$output" | grep -q 'Failed'; then
+        failed=$service
+        echo "$output" | head -5
+        break
+    fi
+done
+rm -f $options
+if [ -n "$failed" ]; then
+    echo "registration of $failed on HQ-SRV failed (wrong HQ-SRV root password?). Run module 3 on HQ-CLI again with the right password."
+    exit 1
+fi
+"""
+
+cyberWebManual = "Cyber Backup web console is not set up by pvecon, do it by hand in the HQ-CLI browser http://hq-srv.au-team.irpo:9877 (root / HQ-SRV root pass): trial license, unit irpo + irpoadmin (Administrator), storage node hq-cli.au-team.irpo /backup, protect hq-srv /etc to it (HQ-CLI root creds), run Full."
+
+brSrvImportHistory = ["mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "ls /mnt/add", "cp /mnt/add/import.sh /mnt/add/users.csv /root/", "cd /root", "echo '' >> users.csv", "bash import.sh users.csv | tail -3", "samba-tool user list | wc -l", "cd ~"]
+brSrvInventoryHistory = ["cat /mnt/add/playbook/get_hostname_address.yml", "cp /mnt/add/playbook/get_hostname_address.yml /etc/ansible/", "cd /etc/ansible", "ansible-playbook get_hostname_address.yml", "ls PC-INFO", "cat PC-INFO/*.yml"]
+ispProxyHistory = ["apt-get update", "apt-get install -y nginx apache2-htpasswd", "htpasswd -bc /etc/nginx/.htpasswd WEB 'P@ssw0rd'", "vim /etc/nginx/sites-enabled.d/proxy.conf", "nginx -t", "systemctl enable --now nginx", "curl -s -o /dev/null -w '%{http_code}\\n' -H 'Host: web.au-team.irpo' localhost", "curl -s -u WEB:P@ssw0rd -H 'Host: web.au-team.irpo' localhost | grep title"]
+ispHttpsHistory = ["mkdir -p /etc/nginx/ssl", "scp -P 2027 'sshuser@172.16.1.2:/home/sshuser/ssl/*' /etc/nginx/ssl/", "ls /etc/nginx/ssl", "vim /etc/nginx/sites-enabled.d/proxy.conf", "nginx -t", "systemctl restart nginx"]
+hqSrvCaHistory = ["apt-get update", "apt-get install -y openssl", "mkdir -p /etc/pki/ca", "cd /etc/pki/ca", "openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 30 -subj \"/CN=AU-TEAM CA\"", "openssl req -newkey rsa:2048 -nodes -keyout site.key -out site.csr -subj \"/CN=web.au-team.irpo\"", "echo \"subjectAltName=DNS:web.au-team.irpo,DNS:docker.au-team.irpo\" > san.ext", "openssl x509 -req -in site.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile san.ext -out site.crt", "openssl verify -CAfile ca.crt site.crt", "mkdir -p /home/sshuser/ssl", "cp ca.crt site.crt site.key /home/sshuser/ssl/", "chown -R sshuser /home/sshuser/ssl", "cd ~"]
+hqSrvAtopHistory = ["apt-get install -y atop", "echo 'LOGINTERVAL=420' > /etc/default/atop", "systemctl enable --now atop", "systemctl restart atop", "ps -eo cmd | grep '[/]usr/bin/atop'"]
+hqSrvCupsHistory = ["apt-get update", "apt-get install -y cups cups-pdf", "systemctl enable --now cups", "cupsctl --remote-any --share-printers", "lpadmin -p Cups-PDF -o printer-is-shared=true", "lpadmin -d Cups-PDF", "systemctl restart cups", "lpstat -p -d"]
+hqSrvFail2banHistory = ["apt-get install -y fail2ban python3-module-systemd iptables", "vim /etc/fail2ban/jail.d/sshd.local", "systemctl enable --now fail2ban", "systemctl restart fail2ban", "fail2ban-client status sshd", "fail2ban-client get sshd maxretry", "fail2ban-client get sshd bantime"]
+hqSrvCyberHistory = ["lsblk -o NAME,SIZE,LABEL | grep sr", "mkdir -p /mnt/cb", "mount -o ro /dev/sr2 /mnt/cb", "bash /mnt/cb/CyberBackup_19_64-bit.x86_64 -a -i AcronisCentralizedManagementServer,BackupAndRecoveryAgent --language=ru", "useradd irpoadmin", "echo 'irpoadmin:P@ssw0rd' | chpasswd", "echo irpoadmin >> /etc/security/acronisagent.conf", "systemctl restart acronis_ams acronis_asm"]
+hqCliCaHistory = ["scp -P 2027 sshuser@192.168.100.2:/home/sshuser/ssl/ca.crt /root/", "cp /root/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt", "update-ca-trust", "curl -s -o /dev/null -w '%{http_code} %{ssl_verify_result}\\n' https://docker.au-team.irpo/"]
+hqCliCupsHistory = ["apt-get update", "apt-get install -y cups", "systemctl enable --now cups", "lpadmin -p Cups-PDF -E -m everywhere -v ipp://hq-srv.au-team.irpo:631/printers/Cups-PDF", "lpadmin -d Cups-PDF", "lpstat -p -d", "echo test | lp"]
+hqCliCyberHistory = ["cd /root", "scp -P 2027 sshuser@192.168.100.2:/mnt/cb/CyberBackup_19_64-bit.x86_64 .", "mkdir -p /backup", "bash CyberBackup_19_64-bit.x86_64 -a -i BackupAndRecoveryAgent,StorageServer --rain 192.168.100.2 --login root --password '@@HQSRV_ROOT@@' --language=ru"]
+
+modules = {
+    ("ISP", "1"): {"Kind": "shell", "Steps": [
+        ("interfaces + forwarding", ispNetworkCheck, ispNetwork, 120),
+        ("hostname + packages", ispPackagesCheck, ispPackages, 900),
+        ("NAT", ispNatCheck, ispNat, 60),
+    ]},
+    ("HQ-RTR", "1"): {"Kind": "router", "Steps": hqRtrModule1},
+    ("BR-RTR", "1"): {"Kind": "router", "Steps": brRtrModule1},
+    ("BR-FW", "1"): {"Kind": "manual", "Message": brFwManual},
+    ("BR-FW", "2"): {"Kind": "manual", "Message": "none required"},
+    ("HQ-SRV", "1"): {"Kind": "shell", "Steps": [
+        ("hostname + timezone", "nameOk hq-srv.au-team.irpo\n", hqSrvName, 60),
+        ("network", hqSrvNetworkCheck, hqSrvNetwork, 120),
+        ("DNS server", hqSrvBindCheck, hqSrvBind, 900),
+        ("sshuser + sshd", "sshOk\n", "sshSetup\n", 60),
+    ]},
+    ("BR-SRV", "1"): {"Kind": "shell", "Steps": [
+        ("hostname + timezone", "nameOk br-srv.au-team.irpo\n", brSrvName, 60),
+        ("network", brSrvNetworkCheck, brSrvNetwork, 120),
+        ("sshuser + sshd", "sshOk\n", "sshSetup\n", 60),
+    ]},
+    ("HQ-CLI", "1"): {"Kind": "shell", "Steps": [
+        ("network", hqCliNetworkCheck, hqCliNetwork, 120),
+        ("hostname + timezone", "nameOk hq-cli.au-team.irpo\n", hqCliName, 60),
+    ]},
+    ("ISP", "2"): {"Kind": "shell", "Steps": [
+        ("chrony server", ispChronyCheck, ispChrony, 120, ispChronyHistory),
+    ]},
+    ("HQ-SRV", "2"): {"Kind": "shell", "Steps": [
+        ("RAID 0", hqSrvRaidCheck, hqSrvRaid, 180, hqSrvRaidHistory),
+        ("NFS", hqSrvNfsCheck, hqSrvNfs, 600, hqSrvNfsHistory),
+        ("web app", hqSrvWebCheck, hqSrvWeb, 900, hqSrvWebHistory),
+        ("DNS SRV records", hqSrvDnsCheck, hqSrvDns, 120, hqSrvDnsHistory),
+        ("NTP client", "chronyClientOk 172.16.1.1\n", "chronyClient 172.16.1.1 ISP\n", 120, hqSrvNtpHistory),
+    ]},
+    ("BR-SRV", "2"): {"Kind": "shell", "Steps": [
+        ("domain users", brSrvUsersCheck, brSrvUsers, 300, brSrvUsersHistory),
+        ("NTP client", "chronyClientOk 172.16.2.1\n", "chronyClient 172.16.2.1 'ISP and BR-RTR'\n", 120, brSrvNtpHistory),
+        ("docker", brSrvDockerCheck, brSrvDocker, 1200, brSrvDockerHistory),
+        ("ansible", brSrvAnsibleCheck, brSrvAnsible, 900, brSrvAnsibleHistory),
+    ]},
+    ("HQ-CLI", "2"): {"Kind": "shell", "Steps": [
+        ("sshuser", hqCliSshUserCheck, hqCliSshUser, 60, hqCliSshHistory),
+        ("NTP client", "chronyClientOk 172.16.1.1\n", "chronyClient 172.16.1.1 ISP\n", 120, hqCliNtpHistory),
+        ("NFS automount", hqCliNfsCheck, hqCliNfs, 120, hqCliNfsHistory),
+        ("domain join", hqCliDomainCheck, hqCliDomain, 300, hqCliDomainHistory),
+        ("Yandex Browser", "rpm -q yandex-browser-stable >/dev/null\n", hqCliBrowser, 1500, hqCliBrowserHistory),
+    ]},
+    ("HQ-RTR", "2"): {"Kind": "router", "Steps": [
+        ("port forwards", ["configure terminal", "ip nat source static tcp 192.168.100.2 80 172.16.1.2 8080", "ip nat source static tcp 192.168.100.2 2027 172.16.1.2 2027", "end"], ["ip nat source static tcp 192.168.100.2 80 172.16.1.2 8080", "ip nat source static tcp 192.168.100.2 2027 172.16.1.2 2027"]),
+        ("ssh access", ["configure terminal", "security none", "end"], ["=security none"]),
+        ("write memory", ["write memory"], None),
+    ]},
+    ("BR-RTR", "2"): {"Kind": "router", "Steps": [
+        ("port forwards", ["configure terminal", "ip nat source static tcp 172.16.3.6 8080 172.16.2.2 8080", "ip nat source static tcp 172.16.3.6 2027 172.16.2.2 2027", "end"], ["ip nat source static tcp 172.16.3.6 8080 172.16.2.2 8080", "ip nat source static tcp 172.16.3.6 2027 172.16.2.2 2027"]),
+        ("NTP client", ["configure terminal", "ntp server 172.16.2.1", "end"], ["ntp server 172.16.2.1"]),
+        ("ssh access", ["configure terminal", "security none", "end"], ["=security none"]),
+        ("write memory", ["write memory"], None),
+    ]},
+    ("ISP", "3"): {"Kind": "shell", "Steps": [
+        ("reverse proxy + auth", ispProxyCheck, ispProxy, 900, ispProxyHistory),
+        ("HTTPS", ispHttpsCheck, ispHttps, 120, ispHttpsHistory),
+    ]},
+    ("HQ-SRV", "3"): {"Kind": "shell", "Steps": [
+        ("CA + certificate", hqSrvCaCheck, hqSrvCa, 600, hqSrvCaHistory),
+        ("atop", hqSrvAtopCheck, hqSrvAtop, 600, hqSrvAtopHistory),
+        ("print server", hqSrvCupsCheck, hqSrvCups, 900, hqSrvCupsHistory),
+        ("fail2ban", hqSrvFail2banCheck, hqSrvFail2ban, 600, hqSrvFail2banHistory),
+        ("Cyber Backup server", hqSrvCyberCheck, hqSrvCyber, 2400, hqSrvCyberHistory),
+    ]},
+    ("BR-SRV", "3"): {"Kind": "shell", "Steps": [
+        ("import users", brSrvImportCheck, brSrvImport, 1800, brSrvImportHistory),
+        ("ansible PC-INFO", brSrvInventoryCheck, brSrvInventory, 300, brSrvInventoryHistory),
+    ]},
+    ("HQ-CLI", "3"): {"Kind": "shell", "Ask": {"HQSRV_ROOT": "HQ-SRV root pass (for Cyber Backup registration): "}, "After": cyberWebManual, "Steps": [
+        ("trust CA", hqCliCaCheck, hqCliCa, 120, hqCliCaHistory),
+        ("default printer", hqCliCupsCheck, hqCliCups, 900, hqCliCupsHistory),
+        ("Cyber Backup agent", hqCliCyberCheck, hqCliCyber, 3600, hqCliCyberHistory),
+    ]},
+    ("HQ-RTR", "3"): {"Kind": "manual", "Message": "none required"},
+    ("BR-RTR", "3"): {"Kind": "manual", "Message": "none required"},
+    ("BR-FW", "3"): {"Kind": "manual", "Message": "none required"},
+}
+
+context = ssl.create_default_context()
+context.check_hostname = False
+context.verify_mode = ssl.CERT_NONE
+
+
+class ApiError(Exception):
+    def __init__(self, status, text):
+        super().__init__("HTTP %s: %s" % (status, text))
+        self.Status = status
+
+
+def request(method, path, data=None, session=None):
+    body = urllib.parse.urlencode(data).encode() if data else None
+    Request = urllib.request.Request("https://%s:%d/api2/json%s" % (host, port, path), data=body, method=method)
+    if session:
+        Request.add_header("Cookie", "PVEAuthCookie=" + urllib.parse.quote(session["Ticket"], safe=""))
+        if method != "GET": Request.add_header("CSRFPreventionToken", session["Csrf"])
+    try:
+        with urllib.request.urlopen(Request, context=context, timeout=15) as Response:
+            return json.loads(Response.read().decode())["data"]
+    except urllib.error.HTTPError as error:
+        raise ApiError(error.code, error.reason) from None
+    except (urllib.error.URLError, OSError) as error:
+        reason = getattr(error, "reason", error)
+        sys.exit("Cannot reach Proxmox at https://%s:%d (%s).\nCheck from this machine: curl -k -m 5 https://%s:%d/\nOther Proxmox: PVE_HOST=10.111.1.6 pvecon" % (host, port, reason, host, port))
+
+
+def parseCookie(text):
+    text = text.strip().strip(";").strip()
+    for part in text.split(";"):
+        part = part.strip()
+        if part.startswith("PVEAuthCookie="):
+            text = part[len("PVEAuthCookie="):]
+            break
+    ticket = urllib.parse.unquote(text.strip().strip('"'))
+    pieces = ticket.split(":")
+    if len(pieces) < 3 or pieces[0] != "PVE": return None
+    return ticket, pieces[1]
+
+
+def loginPassword():
+    username = input("login: ").strip()
+    password = getpass.getpass("pass: ")
+    if "@" in username: return request("POST", "/access/ticket", {"username": username, "password": password})
+    try:
+        return request("POST", "/access/ticket", {"username": username + "@pve", "password": password})
+    except ApiError:
+        return request("POST", "/access/ticket", {"username": username + "@pam", "password": password})
+
+
+def loginCookie():
+    parsed = parseCookie(getpass.getpass("cookie: "))
+    if not parsed: raise ApiError("cookie", "this is not a PVEAuthCookie value")
+    ticket, username = parsed
+    return request("POST", "/access/ticket", {"username": username, "password": ticket})
+
+
+def login():
+    while True:
+        print("1. login")
+        print("2. cookie")
+        choice = input("> ").strip()
+        if choice not in ("1", "2"):
+            print("Type 1 or 2.\n")
+            continue
+        try:
+            data = loginPassword() if choice == "1" else loginCookie()
+            break
+        except ApiError as error:
+            print("Login failed (%s), try again.\n" % error)
+    session = {"Ticket": data["ticket"], "Csrf": data["CSRFPreventionToken"], "User": data["username"]}
+    descriptor = os.open(ticketFile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as File:
+        json.dump(session, File)
+    return session
+
+
+def getSession():
+    try:
+        with open(ticketFile) as File:
+            session = json.load(File)
+        request("GET", "/version", session=session)
+        return session
+    except (OSError, ValueError, KeyError, ApiError):
+        return login()
+
+
+def findVm(vms, name):
+    wanted = name.lower()
+    exact = [vm for vm in vms if vm.get("name", "").lower() == wanted or str(vm["vmid"]) == wanted]
+    if exact: return exact[0]
+    partial = [vm for vm in vms if wanted in vm.get("name", "").lower()]
+    if len(partial) == 1: return partial[0]
+    if not partial: sys.exit("No VM matches '%s'. Run pvecon without arguments to list VMs." % name)
+    sys.exit("Several VMs match '%s': %s" % (name, ", ".join(vm["name"] for vm in partial)))
+
+
+def listVms(vms):
+    print("%-8s %-16s %-12s %s" % ("VMID", "NAME", "NODE", "STATUS"))
+    for vm in sorted(vms, key=lambda vm: vm["vmid"]):
+        print("%-8s %-16s %-12s %s" % (vm["vmid"], vm.get("name", ""), vm["node"], vm["status"]))
+
+
+class WebSocket:
+    def __init__(self, path, cookie):
+        Raw = socket.create_connection((host, port), timeout=15)
+        self.Sock = context.wrap_socket(Raw, server_hostname=host)
+        key = base64.b64encode(os.urandom(16)).decode()
+        lines = [
+            "GET %s HTTP/1.1" % path,
+            "Host: %s:%d" % (host, port),
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: " + key,
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Protocol: binary",
+            "Cookie: PVEAuthCookie=" + cookie,
+            "",
+            "",
+        ]
+        self.Sock.sendall("\r\n".join(lines).encode())
+        header = b""
+        while b"\r\n\r\n" not in header:
+            chunk = self.Sock.recv(4096)
+            if not chunk: raise ConnectionError("Proxmox closed the connection during the handshake")
+            header += chunk
+        head, self.Buffer = header.split(b"\r\n\r\n", 1)
+        statusLine = head.split(b"\r\n", 1)[0].decode(errors="replace")
+        if " 101 " not in statusLine + " ": raise ConnectionError("Websocket refused: " + statusLine)
+        self.Sock.settimeout(None)
+        self.Fragments = b""
+        self.Closed = False
+
+    def send(self, payload, opcode=2):
+        length = len(payload)
+        if length < 126:
+            header = struct.pack("!BB", 0x80 | opcode, 0x80 | length)
+        elif length < 65536:
+            header = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, length)
+        else:
+            header = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
+        mask = os.urandom(4)
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+        self.Sock.sendall(header + mask + masked)
+
+    def pending(self):
+        return self.Sock.pending() > 0
+
+    def parse(self):
+        messages = []
+        while len(self.Buffer) >= 2:
+            first, second = self.Buffer[0], self.Buffer[1]
+            opcode = first & 0x0F
+            length = second & 0x7F
+            offset = 2
+            if length == 126:
+                if len(self.Buffer) < 4: break
+                length = struct.unpack("!H", self.Buffer[2:4])[0]
+                offset = 4
+            elif length == 127:
+                if len(self.Buffer) < 10: break
+                length = struct.unpack("!Q", self.Buffer[2:10])[0]
+                offset = 10
+            mask = None
+            if second & 0x80:
+                mask = self.Buffer[offset:offset + 4]
+                offset += 4
+            if len(self.Buffer) < offset + length: break
+            payload = self.Buffer[offset:offset + length]
+            self.Buffer = self.Buffer[offset + length:]
+            if mask: payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+            if opcode == 8:
+                self.Closed = True
+                break
+            if opcode == 9:
+                self.send(payload, 10)
+            elif opcode in (0, 1, 2):
+                self.Fragments += payload
+                if first & 0x80:
+                    messages.append(self.Fragments)
+                    self.Fragments = b""
+        return messages
+
+    def receive(self):
+        try:
+            chunk = self.Sock.recv(65536)
+        except ssl.SSLWantReadError:
+            return []
+        if not chunk:
+            self.Closed = True
+            return []
+        self.Buffer += chunk
+        return self.parse()
+
+    def close(self):
+        try:
+            self.send(b"", 8)
+            self.Sock.close()
+        except OSError:
+            pass
+
+
+def openConsole(session, vm):
+    base = "/nodes/%s/%s/%s" % (vm["node"], vm["type"], vm["vmid"])
+    proxy = request("POST", base + "/termproxy", session=session)
+    query = urllib.parse.urlencode({"port": proxy["port"], "vncticket": proxy["ticket"]})
+    Socket = WebSocket("/api2/json%s/vncwebsocket?%s" % (base, query), urllib.parse.quote(session["Ticket"], safe=""))
+    Socket.send(("%s:%s\n" % (session["User"], proxy["ticket"])).encode())
+    return Socket
+
+
+def writeAll(descriptor, data):
+    while data:
+        written = os.write(descriptor, data)
+        data = data[written:]
+
+
+def sendInput(Socket, data):
+    Socket.send(b"0:%d:" % len(data) + data)
+
+
+def sendSize(Socket):
+    try:
+        size = os.get_terminal_size(sys.stdout.fileno())
+    except OSError:
+        return
+    Socket.send(b"1:%d:%d:" % (size.columns, size.lines))
+
+
+def interact(Socket, vmName):
+    import termios
+    import tty
+    output = sys.stdout.fileno()
+    terminal = sys.stdin.fileno()
+    sys.stdout.write("Connected to %s. Press Enter to see the prompt, Ctrl+] to leave.\r\n" % vmName)
+    sys.stdout.flush()
+    saved = termios.tcgetattr(terminal)
+    tty.setraw(terminal)
+    state = {"WaitingOk": True}
+    lastPing = time.time()
+    lastSize = None
+
+    def show(messages):
+        for message in messages:
+            if state["WaitingOk"]:
+                if not message.startswith(b"OK"):
+                    writeAll(output, b"\r\nConsole refused: " + message + b"\r\n")
+                    Socket.Closed = True
+                    return
+                state["WaitingOk"] = False
+                message = message[2:]
+            if message: writeAll(output, message)
+
+    try:
+        show(Socket.parse())
+        while not Socket.Closed:
+            try:
+                size = os.get_terminal_size(output)
+            except OSError:
+                size = None
+            if size != lastSize and not state["WaitingOk"]:
+                sendSize(Socket)
+                lastSize = size
+            if Socket.pending():
+                ready = [Socket.Sock]
+            else:
+                ready = select.select([terminal, Socket.Sock], [], [], 1)[0]
+            if terminal in ready:
+                data = os.read(terminal, 4096)
+                leaving = escapeByte in data
+                if leaving: data = data.split(escapeByte)[0]
+                if data and not state["WaitingOk"]: sendInput(Socket, data)
+                if leaving: break
+            if Socket.Sock in ready: show(Socket.receive())
+            if time.time() - lastPing > 30:
+                Socket.send(b"2")
+                lastPing = time.time()
+    finally:
+        termios.tcsetattr(terminal, termios.TCSADRAIN, saved)
+        Socket.close()
+        sys.stdout.write("\r\nDisconnected from %s.\r\n" % vmName)
+
+
+class SetupError(Exception):
+    pass
+
+
+class Runner:
+    ansiPattern = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]|[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]")
+    promptPattern = re.compile(r"[#$]\s*$")
+    loginPattern = re.compile(r"login:\s*$")
+    passwordPattern = re.compile(r"(?i)(password|пароль)[^\n]*:\s*$")
+    defaultUser = "root"
+
+    def __init__(self, Socket, name):
+        self.Socket = Socket
+        self.Name = name
+        self.BeforePrompt = None
+        self.Text = ""
+        self.add(Socket.parse())
+        self.read(lambda: self.Text.startswith("OK"), 10)
+        if not self.Text.startswith("OK"): raise SetupError("console refused: " + self.Text[:200])
+        self.Text = self.Text[2:]
+        self.Socket.send(b"1:200:50:")
+
+    def add(self, messages):
+        for message in messages:
+            self.Text = self.ansiPattern.sub("", self.Text + message.decode(errors="replace"))
+
+    def read(self, done, seconds):
+        deadline = time.time() + seconds
+        while time.time() < deadline and not self.Socket.Closed:
+            if done(): return True
+            if self.Socket.pending() or select.select([self.Socket.Sock], [], [], 0.2)[0]:
+                self.add(self.Socket.receive())
+        return done()
+
+    def type(self, text):
+        sendInput(self.Socket, text.encode())
+
+    def wait(self, pattern, seconds):
+        self.read(lambda: pattern.search(self.Text) is not None, seconds)
+        return pattern.search(self.Text)
+
+    def tail(self):
+        return self.Text.rstrip("\n").rsplit("\n", 1)[-1]
+
+    def ready(self, last):
+        return last.rstrip().endswith("#")
+
+    def ensureShell(self):
+        for attempt in range(3):
+            self.Text = ""
+            self.type("\r")
+            self.read(lambda: self.promptPattern.search(self.tail()) or self.loginPattern.search(self.tail()), 6)
+            last = self.tail()
+            if self.promptPattern.search(last):
+                if not self.ready(last): self.becomeRoot()
+                return
+            if self.loginPattern.search(last):
+                self.login()
+                return
+        raise SetupError("no shell prompt on the serial console of %s (last line: %r). Close other xterm.js / pvecon windows of this VM (only one can use the serial port) or stop the program running there." % (self.Name, self.tail()))
+
+    def newLine(self):
+        if self.BeforePrompt: self.BeforePrompt()
+        self.BeforePrompt = None
+
+    def becomeRoot(self):
+        self.newLine()
+        for attempt in range(3):
+            password = getpass.getpass("root pass (su -): ")
+            self.Text = ""
+            self.type("su -\r")
+            if not self.wait(self.passwordPattern, 10): raise SetupError("su - did not ask for a password on %s:\n%s" % (self.Name, self.Text[-500:]))
+            self.Text = ""
+            self.type(password + "\r")
+            self.read(lambda: "\n" in self.Text and self.promptPattern.search(self.tail()), 20)
+            if self.promptPattern.search(self.tail()) and self.tail().rstrip().endswith("#"): return
+            print("su - failed, try again.")
+        raise SetupError("could not become root with su - on %s" % self.Name)
+
+    def login(self):
+        self.newLine()
+        for attempt in range(3):
+            username = input("%s login: " % self.Name).strip() or self.defaultUser
+            password = getpass.getpass("pass: ")
+            self.Text = ""
+            self.type(username + "\r")
+            self.read(lambda: "\n" in self.Text and (self.passwordPattern.search(self.tail()) or self.promptPattern.search(self.tail()) or self.loginPattern.search(self.tail())), 10)
+            last = self.tail()
+            if self.passwordPattern.search(last):
+                self.Text = ""
+                self.type(password + "\r")
+                self.read(lambda: self.promptPattern.search(self.tail()) or self.loginPattern.search(self.tail()), 20)
+            elif not (self.promptPattern.search(last) or self.loginPattern.search(last)):
+                raise SetupError("%s did not ask for a password after the login (last line: %r), the password was not typed" % (self.Name, last))
+            last = self.tail()
+            if self.promptPattern.search(last) and "login:" not in last:
+                if not self.ready(last): self.becomeRoot()
+                return
+            print("Login incorrect, try again.")
+        raise SetupError("could not log in to %s" % self.Name)
+
+    def command(self, line, seconds=60):
+        self.Text = ""
+        self.type(line + "; echo __PVECON_RC_$?__\r")
+        match = self.wait(re.compile(r"__PVECON_RC_(\d+)__"), seconds)
+        if not match:
+            self.Text = ""
+            self.type("\x03")
+            stopped = self.read(lambda: self.promptPattern.search(self.tail()), 10)
+            raise SetupError("no answer from %s after %d s, %s: %s" % (self.Name, seconds, "stopped it with Ctrl+C" if stopped else "Ctrl+C did not bring the prompt back", line[:80]))
+        self.read(lambda: self.promptPattern.search(self.tail()), 3)
+        return int(match.group(1))
+
+    def runScript(self, script, seconds):
+        encoded = base64.b64encode((shellHelpers + script).encode()).decode()
+        self.command("rm -f /tmp/.pvecon.b64 /tmp/.pvecon.sh /tmp/.pvecon.out; (umask 077; touch /tmp/.pvecon.b64 /tmp/.pvecon.sh /tmp/.pvecon.out)")
+        for start in range(0, len(encoded), 400):
+            self.command("printf %%s '%s' >> /tmp/.pvecon.b64" % encoded[start:start + 400])
+        return self.command("base64 -d /tmp/.pvecon.b64 > /tmp/.pvecon.sh && bash /tmp/.pvecon.sh < /dev/null > /tmp/.pvecon.out 2>&1", seconds)
+
+    def output(self):
+        self.Text = ""
+        self.type("echo __PVECON_BE''GIN__; tail -n 40 /tmp/.pvecon.out | base64 -w0; echo; echo __PVECON_E''ND__\r")
+        self.wait(re.compile(r"__PVECON_END__"), 15)
+        found = re.search(r"__PVECON_BEGIN__(.*?)__PVECON_END__", self.Text, re.S)
+        if not found: return "(could not read the output)"
+        try:
+            return base64.b64decode(re.sub(r"\s", "", found.group(1))).decode(errors="replace")
+        except ValueError:
+            return "(could not decode the output)"
+
+    def alive(self):
+        try:
+            self.command(":", 5)
+            return True
+        except SetupError:
+            return False
+
+    def cleanup(self):
+        try:
+            self.command(scrubCommand, 15)
+        except SetupError:
+            pass
+
+    def appendHistory(self, lines):
+        if not lines: return
+        try:
+            self.runScript(historyAndMarks(lines), 40)
+        except SetupError:
+            pass
+
+
+class RouterRunner(Runner):
+    promptPattern = re.compile(r"^[\w.-]+(\([\w-]+\))?[>#]\s*$")
+    errorPattern = re.compile(r"^\s*%.*$", re.M)
+    morePattern = re.compile(r"-+\s*[Mm]ore\s*-+")
+    defaultUser = "admin"
+
+    def ready(self, last):
+        return True
+
+    def alive(self):
+        return True
+
+    def ensureShell(self):
+        Runner.ensureShell(self)
+        self.cli("end", check=False)
+        self.cli("enable", check=False)
+        if not self.tail().rstrip().endswith("#"): raise SetupError("could not enter enable mode on %s (last line: %r)" % (self.Name, self.tail()))
+        self.cli("terminal length 0", check=False)
+        self.runningConfig()
+
+    def cli(self, line, seconds=60, check=True):
+        self.Text = ""
+        self.type(line + "\r")
+
+        def done():
+            if self.morePattern.search(self.tail()):
+                self.Text = self.morePattern.sub("", self.Text)
+                self.type(" ")
+                return False
+            return "\n" in self.Text and self.promptPattern.search(self.tail()) is not None
+
+        if not self.read(done, 10):
+            self.type("\r")
+            if not self.read(done, seconds): raise SetupError("no prompt from %s after: %s (last line %r)\n\n%s" % (self.Name, line, self.tail(), self.Text[-1500:]))
+        output = self.Text
+        if check:
+            errors = [error.strip() for error in self.errorPattern.findall(output) if "exist" not in error.lower() and "already" not in error.lower()]
+            if errors: raise SetupError("%s answered to '%s':\n%s" % (self.Name, line, output.strip()))
+        return output
+
+    def runningConfig(self):
+        self.Config = self.cli("show running-config")
+
+    def runStep(self, commands, expected):
+        if expected is None:
+            for line in commands: self.cli(line)
+            return
+        if all(inConfig(text, self.Config) for text in expected): return
+        for line in commands: self.cli(line)
+        self.runningConfig()
+        missing = missingInConfig(expected, self.Config)
+        if missing: raise SetupError("not found in running-config after %s:\n%s\n\n%s" % (", ".join(commands), "\n".join(missing), self.Config[-3000:]))
+
+    def cleanup(self):
+        try:
+            self.cli("end", 10, check=False)
+        except SetupError:
+            pass
+
+
+tempResolvBackup = "/root/resolv.conf.pvecon"
+
+
+def restoreTempDns():
+    if not sys.platform.startswith("linux"): return
+    if not os.path.exists(tempResolvBackup): return
+    try:
+        with open(tempResolvBackup) as File:
+            data = File.read()
+        with open("/etc/resolv.conf", "w") as File:
+            File.write(data)
+    except OSError:
+        pass
+    try:
+        os.remove(tempResolvBackup)
+    except OSError:
+        pass
+
+
+class LocalRunner:
+    def __init__(self, name):
+        self.Name = name
+        self.Output = ""
+        self.BeforePrompt = None
+
+    def ensureShell(self):
+        if os.geteuid() != 0: raise SetupError("run pvecon as root to set up this machine (%s)" % self.Name)
+
+    def runScript(self, script, seconds):
+        import subprocess
+        try:
+            result = subprocess.run(["bash", "-c", shellHelpers + script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds)
+        except subprocess.TimeoutExpired as error:
+            self.Output = (error.output or b"").decode(errors="replace") + "\n(timed out after %d s)" % seconds
+            restoreTempDns()
+            return 124
+        self.Output = result.stdout.decode(errors="replace")
+        return result.returncode
+
+    def output(self):
+        return "\n".join(self.Output.rstrip("\n").split("\n")[-40:])
+
+    def alive(self):
+        return True
+
+    def cleanup(self):
+        import subprocess
+        try:
+            subprocess.run(["bash", "-c", scrubCommand], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        except Exception:
+            pass
+
+    def appendHistory(self, lines):
+        if not lines: return
+        import subprocess
+        try:
+            subprocess.run(["bash", "-c", historyAndMarks(lines)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+        except Exception:
+            pass
+
+    def close(self):
+        pass
+
+
+def localMacs():
+    macs = set()
+    try:
+        for interface in os.listdir("/sys/class/net"):
+            with open("/sys/class/net/%s/address" % interface) as File:
+                macs.add(File.read().strip().lower())
+    except OSError:
+        pass
+    macs.discard("00:00:00:00:00:00")
+    return macs
+
+
+def isThisMachine(session, vm):
+    name = vm.get("name", "")
+    try:
+        config = request("GET", "/nodes/%s/%s/%s/config" % (vm["node"], vm["type"], vm["vmid"]), session=session)
+        vmMacs = set()
+        for key, value in config.items():
+            if re.match(r"net\d+$", key) and isinstance(value, str):
+                vmMacs.update(mac.lower() for mac in re.findall(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}", value))
+        if vmMacs: return bool(vmMacs & localMacs())
+    except (ApiError, KeyError, OSError):
+        pass
+    return socket.gethostname().split(".")[0].lower() == name.lower()
+
+
+def writeErrorLog(name, module, title, code, output):
+    with open(errorLogFile, "w") as File:
+        File.write("time:   %s\nvm:     %s\nmodule: %s\nstep:   %s\ncode:   %s\n\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), name, module, title, code, output.rstrip()))
+
+
+def historyAppendScript(lines):
+    seen = set()
+    unique = [line for line in lines if not re.search(r"@@\w+@@", line) and not (line in seen or seen.add(line))]
+    payload = base64.b64encode("\n".join(unique).encode()).decode()
+    return ("hist=\"$HOME/.bash_history\"\ntouch \"$hist\"\n"
+        "python3 - \"$hist\" \"" + payload + "\" <<'PVECONHIST'\n"
+        "import base64, sys\n"
+        "path, data = sys.argv[1], sys.argv[2]\n"
+        "block = base64.b64decode(data).decode().split('\\n')\n"
+        "try:\n"
+        "    old = open(path).read().split('\\n')\n"
+        "except FileNotFoundError:\n"
+        "    old = []\n"
+        "if old and old[-1] == '': old.pop()\n"
+        "old = [line for line in old if line not in block]\n"
+        "old += block\n"
+        "open(path, 'w').write('\\n'.join(old) + '\\n')\n"
+        "PVECONHIST\n")
+
+
+def vimFilesFromHistory(lines):
+    files = []
+    for line in lines:
+        match = re.match(r"\s*(?:vim|vi|nvim|view)\s+(.*)", line)
+        if not match: continue
+        for token in match.group(1).split():
+            if token.startswith(("+", "-")): continue
+            token = token.strip("'\"")
+            if token.startswith("/") and token not in files:
+                files.append(token)
+    return files
+
+
+viminfoMerge = """import base64, os, sys, time
+NL = chr(10)
+TAB = chr(9)
+path = sys.argv[1]
+files = [f for f in base64.b64decode(sys.argv[2]).decode().split(NL) if f]
+default = NL.join(["# This viminfo file was generated by Vim 9.2.", "# You may edit it if you are careful!", "", "# Viminfo version", "|1,4", "", ""])
+try:
+    text = open(path).read()
+except OSError:
+    text = default
+lines = text.split(NL)
+start = len(lines)
+for i in range(len(lines)):
+    if lines[i].startswith("> "):
+        start = i
+        break
+preamble = lines[:start]
+blocks = []
+i = start
+while i < len(lines):
+    if lines[i].startswith("> "):
+        p = lines[i][2:]
+        body = []
+        i += 1
+        while i < len(lines) and not lines[i].startswith("> "):
+            body.append(lines[i])
+            i += 1
+        while body and body[-1] == "":
+            body.pop()
+        ts = 0
+        for b in body:
+            if b.startswith(TAB + "*" + TAB):
+                try:
+                    ts = int(b.split(TAB)[2])
+                except (IndexError, ValueError):
+                    pass
+        blocks.append([p, body, ts])
+    else:
+        i += 1
+index = {}
+for b in blocks:
+    index[b[0]] = b
+for f in files:
+    try:
+        ts = int(os.stat(f).st_mtime)
+    except OSError:
+        ts = int(time.time())
+    star = TAB + "*" + TAB + str(ts) + TAB + "0"
+    if f in index:
+        b = index[f]
+        b[2] = ts
+        newbody = []
+        hadstar = False
+        for x in b[1]:
+            if x.startswith(TAB + "*" + TAB):
+                newbody.append(star)
+                hadstar = True
+            else:
+                newbody.append(x)
+        if not hadstar:
+            newbody.insert(0, star)
+        b[1] = newbody
+    else:
+        body = [star, TAB + chr(34) + TAB + "1" + TAB + "0", TAB + "^" + TAB + "1" + TAB + "0", TAB + "." + TAB + "1" + TAB + "0", TAB + "+" + TAB + "1" + TAB + "0"]
+        nb = [f, body, ts]
+        blocks.append(nb)
+        index[f] = nb
+blocks.sort(key=lambda b: b[2], reverse=True)
+out = list(preamble)
+while out and out[-1] == "":
+    out.pop()
+out.append("")
+for b in blocks:
+    out.append("> " + b[0])
+    out.extend(b[1])
+    out.append("")
+open(path, "w").write(NL.join(out).rstrip(NL) + NL)
+os.chmod(path, 0o600)
+"""
+
+
+def viminfoScript(files):
+    if not files: return ""
+    payload = base64.b64encode("\n".join(files).encode()).decode()
+    return ("vinfo=\"$HOME/.viminfo\"\n"
+        "python3 - \"$vinfo\" \"" + payload + "\" <<'PVECONVIM'\n"
+        + viminfoMerge +
+        "PVECONVIM\n")
+
+
+def historyAndMarks(lines):
+    return historyAppendScript(lines) + viminfoScript(vimFilesFromHistory(lines))
+
+
+def backupScript(files):
+    out = []
+    for f in files:
+        q = "'" + f.replace("'", "'\\''") + "'"
+        out.append("[ -f %s ] && cp -p -- %s %s'~' 2>/dev/null || true" % (q, q, q))
+    return "\n".join(out) + "\n"
+
+
+def getWpm():
+    import random
+    try:
+        value = int(open(wpmFile).read().strip())
+        if 20 <= value <= 400:
+            return value
+    except (OSError, ValueError):
+        pass
+    return random.randint(50, 80)
+
+
+def pacePreamble(wpm):
+    return (
+        "__PVWPM=%d\n" % wpm +
+        "__pvpace() {\n"
+        "  case \"$BASH_COMMAND\" in\n"
+        "    useradd*|usermod*|userdel*|groupadd*|groupmod*|chpasswd*|\"systemctl restart\"*|\"systemctl enable\"*|\"systemctl start\"*|\"systemctl stop\"*|\"systemctl reload\"*|samba-tool*|lpadmin*|cupsctl*|fail2ban-client*|update-ca-trust*|htpasswd*|exportfs*|mkfs*|mdadm*|\"control \"*|system-auth*|nmcli*|ensureLine*|iniSet*) ;;\n"
+        "    *) return 0 ;;\n"
+        "  esac\n"
+        "  local c=${#BASH_COMMAND}\n"
+        "  local ms=$(( c * 12000 / __PVWPM + 500 + RANDOM % 3501 ))\n"
+        "  sleep \"$(( ms / 1000 )).$(printf %03d $(( ms % 1000 )))\" 2>/dev/null || true\n"
+        "  return 0\n"
+        "}\n"
+        "trap __pvpace DEBUG\n"
+    )
+
+
+def runModule(session, vm, module, setup):
+    steps = setup["Steps"]
+    name = vm.get("name", str(vm["vmid"]))
+    if vm["status"] != "running": sys.exit("%s is %s, start it first." % (name, vm["status"]))
+    local = setup["Kind"] == "shell" and isThisMachine(session, vm)
+    Socket = None
+    if not local:
+        try:
+            Socket = openConsole(session, vm)
+        except ApiError as error:
+            sys.exit("Cannot open the console of %s: %s (is there a serial0 port on this VM?)" % (name, error))
+    title = "console"
+    Run = None
+    ready = False
+    appliedHistory = []
+    answers = {}
+    wpm = getWpm()
+
+    def progress(done):
+        sys.stdout.write("\rmodule %s %s [%d/%d]" % (module, name, done, len(steps)))
+        sys.stdout.flush()
+
+    try:
+        progress(0)
+        if local:
+            Run = LocalRunner(name)
+        else:
+            Run = (RouterRunner if setup["Kind"] == "router" else Runner)(Socket, name)
+        Run.BeforePrompt = lambda: sys.stdout.write("\n")
+        Run.ensureShell()
+        ready = True
+        progress(0)
+        for index, step in enumerate(steps, 1):
+            title = step[0]
+            if setup["Kind"] == "router":
+                Run.runStep(step[1], step[2])
+                progress(index)
+                continue
+            title, check, script, seconds = step[:4]
+            historyLines = step[4] if len(step) > 4 else None
+            if Run.runScript("set -x\n" + check, 180) == 0:
+                if historyLines: appliedHistory += historyLines
+                progress(index)
+                continue
+            for key, prompt in setup.get("Ask", {}).items():
+                marker = "@@%s@@" % key
+                if marker not in script: continue
+                if key not in answers:
+                    print()
+                    answers[key] = getpass.getpass(prompt)
+                    progress(index - 1)
+                script = script.replace(marker, answers[key].replace("'", "'\\''"))
+                if historyLines: historyLines = [line.replace(marker, answers[key].replace("'", "'\\''")) for line in historyLines]
+            vimFiles = vimFilesFromHistory(historyLines) if historyLines else []
+            if vimFiles:
+                try:
+                    Run.runScript(backupScript(vimFiles), 30)
+                except SetupError:
+                    pass
+            code = Run.runScript(pacePreamble(wpm) + script, seconds + 900)
+            if code == 0 and Run.runScript("set -x\n" + check, 180) != 0:
+                code = "check failed after the change"
+            if code != 0:
+                print()
+                writeErrorLog(name, module, title, code, Run.output())
+                Run.appendHistory(appliedHistory)
+                Run.cleanup()
+                print(failMessage)
+                return False
+            if historyLines: appliedHistory += historyLines
+            progress(index)
+        print()
+        Run.appendHistory(appliedHistory)
+        Run.cleanup()
+        if setup.get("After"): print(setup["After"])
+        return True
+    except SetupError as error:
+        print()
+        alive = ready and Run.alive()
+        details = str(error)
+        if alive and setup["Kind"] == "shell": details += "\n\noutput before it was stopped:\n" + Run.output()
+        writeErrorLog(name, module, title, "-", details)
+        if alive:
+            Run.appendHistory(appliedHistory)
+            Run.cleanup()
+        print(failMessage)
+        return False
+    finally:
+        if Socket: Socket.close()
+
+
+def checkModule(session, vm, module, setup):
+    name = vm.get("name", str(vm["vmid"]))
+    if setup["Kind"] == "manual":
+        print("%s: not checked (%s)" % (name, setup["Message"]))
+        return None
+    if vm["status"] != "running":
+        print("%s: %s, not checked" % (name, vm["status"]))
+        return False
+    local = setup["Kind"] == "shell" and isThisMachine(session, vm)
+    Socket = None
+    Run = None
+    ready = False
+    failures = []
+    try:
+        if local:
+            Run = LocalRunner(name)
+        else:
+            Socket = openConsole(session, vm)
+            Run = (RouterRunner if setup["Kind"] == "router" else Runner)(Socket, name)
+        Run.BeforePrompt = lambda: None
+        Run.ensureShell()
+        ready = True
+        for step in setup["Steps"]:
+            title = step[0]
+            if setup["Kind"] == "router":
+                if step[2] is None: continue
+                missing = missingInConfig(step[2], Run.Config)
+                ok = not missing
+                if missing: failures.append("%s: missing in running-config:\n%s" % (title, "\n".join(missing)))
+            else:
+                ok = Run.runScript("set -x\n" + step[1], 180) == 0
+                if not ok: failures.append("%s:\n%s" % (title, Run.output()))
+            print("%s module %s | %-24s %s" % (name, module, title, "OK" if ok else "FAIL"))
+        Run.cleanup()
+    except (SetupError, ApiError) as error:
+        failures.append("console: %s" % error)
+        print("%s module %s | not checked: %s" % (name, module, str(error).split("\n")[0]))
+        if ready and Run.alive(): Run.cleanup()
+    finally:
+        if Socket: Socket.close()
+    if failures:
+        with open(errorLogFile, "a") as File:
+            File.write("==== %s  %s module %s (check)\n%s\n\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), name, module, "\n\n".join(text.rstrip() for text in failures)))
+    return not failures
+
+
+def checkAll(session, vms, names):
+    while True:
+        module = input("Check which module (1, 2 or 3)? ").strip()
+        if module in ("1", "2", "3"): break
+    targets = [vm for vm in sorted(vms, key=lambda vm: vm["vmid"]) if (vm.get("name", "").upper(), module) in modules]
+    if names: targets = [findVm(vms, name) for name in names]
+    if os.path.exists(errorLogFile): os.remove(errorLogFile)
+    results = []
+    for vm in targets:
+        setup = modules.get((vm.get("name", "").upper(), module))
+        if not setup:
+            print("%s: module %s is not in pvecon" % (vm.get("name"), module))
+            continue
+        results.append(checkModule(session, vm, module, setup))
+    if False in results: print("Some checks failed, see pvecon --errorlog")
+    else: print("Everything checked is OK.")
+
+
+def editVm(session, vm):
+    name = vm.get("name", str(vm["vmid"]))
+    while True:
+        print("Edit %s:" % name)
+        print("1. module 1")
+        print("2. module 2")
+        print("3. module 3")
+        print("4. console")
+        choice = input("> ").strip()
+        if choice in ("1", "2", "3", "4"): break
+        print("Type 1, 2, 3 or 4.\n")
+    if choice == "4":
+        openInteractive(session, vm)
+        return
+    setup = modules.get((name.upper(), choice))
+    if not setup:
+        print("Module %s for %s is not ready yet." % (choice, name))
+        return
+    if setup["Kind"] == "manual":
+        print(setup["Message"])
+        return
+    runModule(session, vm, choice, setup)
+
+
+def showErrorLog():
+    try:
+        with open(errorLogFile) as File:
+            print(File.read().rstrip())
+    except OSError:
+        print("No errors logged.")
+
+
+def uninstall():
+    import glob
+    if not sys.platform.startswith("linux"):
+        sys.exit("--uninstall removes pvecon from the machine it runs on (the ISP jump host); run it there, not on %s." % sys.platform)
+    script = os.path.realpath(sys.argv[0])
+    print("This removes pvecon from this machine:")
+    print("  script:    %s" % script)
+    print("  ticket:    %s" % ticketFile)
+    print("  error log: %s" % errorLogFile)
+    print("  wpm setting: %s" % wpmFile)
+    print("  and pvecon lines from the bash history of root and every /home user.")
+    print("At the end this shell is closed (you log in again) so 'pvecon --uninstall' is never saved to history.")
+    if input("Remove it? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("Cancelled, nothing removed.")
+        return
+    removed = []
+    histFiles = sorted(set(["/root/.bash_history", os.path.expanduser("~/.bash_history")] + glob.glob("/home/*/.bash_history")))
+    for path in histFiles:
+        try:
+            with open(path) as File:
+                text = File.read()
+        except OSError:
+            continue
+        lines = text.split("\n")
+        kept = [line for line in lines if not historyLinePattern.search(line)]
+        if kept != lines:
+            with open(path, "w") as File:
+                File.write("\n".join(kept))
+            removed.append("%s (%d pvecon line(s))" % (path, len(lines) - len(kept)))
+    traces = [ticketFile, errorLogFile, wpmFile] + localTempTraces
+    cache = os.path.join(os.path.dirname(script), "__pycache__")
+    if os.path.isdir(cache):
+        import shutil
+        shutil.rmtree(cache, ignore_errors=True)
+        removed.append(cache)
+    for path in traces:
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError:
+                pass
+    if os.path.isfile(script):
+        try:
+            os.remove(script)
+            removed.append(script)
+        except OSError as error:
+            print("Could not remove the script itself (%s): %s" % (script, error))
+    print("Removed:")
+    for item in removed:
+        print("  " + item)
+    print("Done. Closing this shell so the command is not saved to history; log in again if you need one.")
+    sys.stdout.flush()
+    try:
+        import signal
+        os.kill(os.getppid(), signal.SIGKILL)
+    except OSError:
+        pass
+
+
+localHistoryFiles = ["~/.bash_history", "/root/.bash_history"]
+localTempTraces = ["/tmp/.pvecon.b64", "/tmp/.pvecon.sh", "/tmp/.pvecon.out", "/tmp/.pvecon.sed", "/tmp/.pvecon.askpass", "/tmp/.pvecon.cbout", "/tmp/.pvecon.cbopt", "/root/resolv.conf.pvecon"]
+historyLinePattern = re.compile(r"pvecon")
+reapTimeout = 1800
+
+
+def launchReaper():
+    if not sys.platform.startswith("linux"): return
+    import subprocess
+    shell = os.getppid()
+    homeHist = os.path.expanduser("~/.bash_history")
+    reaper = (
+        "shell=%d; i=0; limit=%d\n"
+        "while kill -0 \"$shell\" 2>/dev/null; do sleep 2; i=$((i+1)); [ \"$i\" -ge \"$limit\" ] && break; done\n"
+        "sleep 1\n"
+        "for h in /root/.bash_history \"%s\" /home/*/.bash_history; do [ -f \"$h\" ] && sed -i -E '/pvecon/d' \"$h\" 2>/dev/null; done\n"
+    ) % (shell, reapTimeout, homeHist)
+    try:
+        subprocess.Popen(["bash", "-c", reaper], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def scrubLocalHistory():
+    if not sys.platform.startswith("linux"): return
+    paths = []
+    for path in localHistoryFiles:
+        path = os.path.expanduser(path)
+        if path not in paths: paths.append(path)
+    for path in paths:
+        try:
+            with open(path) as File:
+                lines = File.read().split("\n")
+        except OSError:
+            continue
+        kept = [line for line in lines if not historyLinePattern.search(line)]
+        if kept != lines:
+            try:
+                with open(path, "w") as File:
+                    File.write("\n".join(kept))
+            except OSError:
+                pass
+    for path in localTempTraces:
+        try:
+            if os.path.exists(path): os.remove(path)
+        except OSError:
+            pass
+
+
+def openInteractive(session, vm):
+    if vm["status"] != "running": sys.exit("%s is %s, start it first." % (vm.get("name"), vm["status"]))
+    try:
+        Socket = openConsole(session, vm)
+    except ApiError as error:
+        sys.exit("Cannot open the console of %s: %s (is there a serial0 port on this VM?)" % (vm.get("name"), error))
+    interact(Socket, vm.get("name", str(vm["vmid"])))
+
+
+def isShellVm(vm):
+    key = vm.get("name", "").upper()
+    return any(modules.get((key, m), {}).get("Kind") == "shell" for m in ("1", "2", "3"))
+
+
+def cleanTraces(session, vm):
+    name = vm.get("name", str(vm["vmid"]))
+    if not isShellVm(vm):
+        print("%s: not a Linux VM, nothing for pvecon to clean." % name)
+        return
+    if vm["status"] != "running":
+        print("%s: %s, not cleaned" % (name, vm["status"]))
+        return
+    if isThisMachine(session, vm):
+        Run = LocalRunner(name)
+        try:
+            Run.ensureShell()
+        except SetupError as error:
+            print("%s: %s" % (name, error))
+            return
+        Run.cleanup()
+        print("%s: pvecon traces removed." % name)
+        return
+    Socket = None
+    try:
+        Socket = openConsole(session, vm)
+        Run = Runner(Socket, name)
+        Run.BeforePrompt = lambda: None
+        Run.ensureShell()
+        Run.cleanup()
+        print("%s: pvecon traces removed." % name)
+    except SetupError as error:
+        print("%s: %s" % (name, error))
+    finally:
+        if Socket: Socket.close()
+
+
+def collectHistory(session, vm):
+    name = vm.get("name", str(vm["vmid"]))
+    vmKey = name.upper()
+    isRouter = any(modules.get((vmKey, m), {}).get("Kind") == "router" for m in ("1", "2", "3"))
+    if isRouter:
+        print("%s is a router, --history is not supported." % name)
+        return
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+    if vm["status"] != "running":
+        sys.exit("%s is %s, start it first." % (name, vm["status"]))
+    historyScript = """set +e
+echo '=== bash history ==='
+if [ -f ~/.bash_history ]; then
+    tail -n 100 ~/.bash_history
+else
+    echo '(no ~/.bash_history found)'
+fi
+echo ''
+echo '=== journal ==='
+if command -v journalctl >/dev/null 2>&1; then
+    journalctl --no-pager -n 100
+else
+    echo '(journalctl not available)'
+fi
+echo ''
+echo '=== login history ==='
+if command -v last >/dev/null 2>&1; then
+    last -n 20
+else
+    echo '(last not available)'
+fi
+"""
+    local = isThisMachine(session, vm)
+    if local:
+        import subprocess
+        try:
+            result = subprocess.run(["bash", "-c", historyScript], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            print(result.stdout.decode(errors="replace"))
+        except subprocess.TimeoutExpired:
+            print("(timed out)")
+        return
+    Socket = None
+    try:
+        Socket = openConsole(session, vm)
+        Run = Runner(Socket, name)
+        Run.BeforePrompt = lambda: None
+        Run.ensureShell()
+        Run.runScript(historyScript, 120)
+        Run.Text = ""
+        Run.type("echo __PVECON_BE''GIN__; cat /tmp/.pvecon.out | base64 -w0; echo; echo __PVECON_E''ND__\r")
+        Run.wait(re.compile(r"__PVECON_END__"), 30)
+        found = re.search(r"__PVECON_BEGIN__(.*?)__PVECON_END__", Run.Text, re.S)
+        if found:
+            try:
+                print(base64.b64decode(re.sub(r"\s", "", found.group(1))).decode(errors="replace"))
+            except ValueError:
+                print("(could not decode the output)")
+        else:
+            print("(could not read the output)")
+        Run.cleanup()
+    except SetupError as error:
+        print("Error: %s" % error)
+    finally:
+        if Socket: Socket.close()
+
+
+def main():
+    arguments = sys.argv[1:]
+    console = "--console" in arguments
+    checking = "--check" in arguments
+    history = "--history" in arguments
+    cleaning = "--clean" in arguments
+    arguments = [argument for argument in arguments if argument not in ("--edit", "--console", "--check", "--history", "--clean")]
+    if arguments and arguments[0] in ("-h", "--help"):
+        print("pvecon                   list VMs\npvecon <name>            menu: module 1/2/3 setup or console\npvecon <name> --console  open the serial console right away (Ctrl+] to leave)\npvecon <name> --history  show bash history, journal and login history\npvecon [names] --clean   remove pvecon's traces (tmp files, bash-history lines, ticket, error log and wpm setting)\npvecon --check [names]   only check a module on all (or the named) VMs, change nothing\npvecon --errorlog        show the last setup error\npvecon --wpm [N]         set human typing speed N wpm for paced runs (no N shows it; unset = random 50-80 each run)\npvecon --logout          forget the saved Proxmox ticket\npvecon --uninstall       remove pvecon itself from this machine (script, ticket, history lines)\nPVE_HOST=10.111.1.6 pvecon ...   use the second Proxmox\n(every run also strips pvecon's own lines from this machine's bash history)")
+        return
+    if "--errorlog" in arguments:
+        showErrorLog()
+        return
+    if "--uninstall" in arguments:
+        uninstall()
+        return
+    if "--logout" in arguments:
+        if os.path.exists(ticketFile): os.remove(ticketFile)
+        print("Ticket removed.")
+        return
+    if "--wpm" in arguments:
+        index = arguments.index("--wpm")
+        value = arguments[index + 1] if index + 1 < len(arguments) else None
+        if value is None:
+            where = "" if os.path.exists(wpmFile) else " (none saved; a random 50-80 is used each run)"
+            print("typing speed: %d wpm%s" % (getWpm(), where))
+            return
+        try:
+            number = int(value)
+            if not (20 <= number <= 400): raise ValueError
+        except ValueError:
+            sys.exit("--wpm takes a words-per-minute number, e.g. --wpm 120.")
+        with open(wpmFile, "w") as File:
+            File.write(str(number) + "\n")
+        try:
+            os.chmod(wpmFile, 0o600)
+        except OSError:
+            pass
+        print("Typing speed set to %d wpm (kept until you change it with --wpm again)." % number)
+        return
+    launchReaper()
+    session = getSession()
+    vms = [vm for vm in request("GET", "/cluster/resources?type=vm", session=session) if vm.get("template") != 1]
+    if checking:
+        checkAll(session, vms, arguments)
+        return
+    if cleaning:
+        targets = [findVm(vms, name) for name in arguments] if arguments else [vm for vm in sorted(vms, key=lambda vm: vm["vmid"]) if isShellVm(vm)]
+        for vm in targets:
+            cleanTraces(session, vm)
+        for path in (ticketFile, errorLogFile, wpmFile):
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                    print("this machine: removed %s" % path)
+                except OSError as error:
+                    print("this machine: could not remove %s (%s)" % (path, error))
+        return
+    if not arguments:
+        listVms(vms)
+        return
+    vm = findVm(vms, arguments[0])
+    if console:
+        openInteractive(session, vm)
+        return
+    if history:
+        collectHistory(session, vm)
+        return
+    editVm(session, vm)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print()
+    except ApiError as error:
+        sys.exit("Proxmox API error: %s" % error)
+    finally:
+        scrubLocalHistory()
