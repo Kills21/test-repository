@@ -34,7 +34,7 @@ errorLogFile = os.path.expanduser("~/.pvecon_errorlog")
 wpmFile = os.path.expanduser("~/.pvecon_wpm")
 escapeByte = b"\x1d"
 failMessage = "some commands failed to set up, you might need to do other machines. (write --errorlog to see error)"
-scrubCommand = "rm -rf /tmp/.pvecon.* /root/.pvecon.* /root/resolv.conf.pvecon 2>/dev/null; for h in /root /home/*; do [ -f \"$h/.bash_history\" ] && sed -i -E '/\\.pvecon|__PVECON/d' \"$h/.bash_history\" 2>/dev/null; done"
+scrubCommand = "rm -rf /tmp/.pvecon.* /root/.pvecon.* /root/resolv.conf.pvecon 2>/dev/null; for h in /root /home/*; do [ -f \"$h/.bash_history\" ] && sed -i -E '/\\.pvecon|__PVECON|PVE_HOST|PVE_USER/d' \"$h/.bash_history\" 2>/dev/null; done"
 
 shellHelpers = r"""set -e
 dnsChecked=
@@ -2213,7 +2213,7 @@ def uninstall():
 
 localHistoryFiles = ["~/.bash_history", "/root/.bash_history"]
 localTempTraces = ["/tmp/.pvecon.b64", "/tmp/.pvecon.sh", "/tmp/.pvecon.out", "/tmp/.pvecon.sed", "/tmp/.pvecon.askpass", "/tmp/.pvecon.cbout", "/tmp/.pvecon.cbopt", "/root/resolv.conf.pvecon"]
-historyLinePattern = re.compile(r"pvecon")
+historyLinePattern = re.compile(r"pvecon|PVE_HOST|PVE_USER")
 reapTimeout = 1800
 
 
@@ -2226,7 +2226,7 @@ def launchReaper():
         "shell=%d; i=0; limit=%d\n"
         "while kill -0 \"$shell\" 2>/dev/null; do sleep 2; i=$((i+1)); [ \"$i\" -ge \"$limit\" ] && break; done\n"
         "sleep 1\n"
-        "for h in /root/.bash_history \"%s\" /home/*/.bash_history; do [ -f \"$h\" ] && sed -i -E '/pvecon/d' \"$h\" 2>/dev/null; done\n"
+        "for h in /root/.bash_history \"%s\" /home/*/.bash_history; do [ -f \"$h\" ] && sed -i -E '/pvecon|PVE_HOST|PVE_USER/d' \"$h\" 2>/dev/null; done\n"
     ) % (shell, reapTimeout, homeHist)
     try:
         subprocess.Popen(["bash", "-c", reaper], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -2383,7 +2383,7 @@ def main():
     cleaning = "--clean" in arguments
     arguments = [argument for argument in arguments if argument not in ("--edit", "--console", "--check", "--history", "--clean")]
     if arguments and arguments[0] in ("-h", "--help"):
-        print("pvecon                   list VMs\npvecon <name>            menu: module 1/2/3 setup or console\npvecon <name> --console  open the serial console right away (Ctrl+] to leave)\npvecon <name> --history  show bash history, journal and login history\npvecon [names] --clean   remove pvecon's traces (tmp files, bash-history lines, ticket, error log and wpm setting)\npvecon --check [names]   only check a module on all (or the named) VMs, change nothing\npvecon --errorlog        show the last setup error\npvecon --wpm [N]         set human typing speed N wpm for paced runs (no N shows it; unset = random 50-80 each run)\npvecon --logout          forget the saved Proxmox ticket\npvecon --uninstall       remove pvecon itself from this machine (script, ticket, history lines)\nPVE_HOST=10.111.1.6 pvecon ...   use the second Proxmox\n(every run also strips pvecon's own lines from this machine's bash history)")
+        print("pvecon                   list VMs\npvecon <name>            menu: module 1/2/3 setup or console\npvecon <name> --console  open the serial console right away (Ctrl+] to leave)\npvecon <name> --history  show bash history, journal and login history\npvecon [names] --clean   remove pvecon's traces (tmp files, bash-history lines, ticket, error log and wpm setting)\npvecon --check [names]   only check a module on all (or the named) VMs, change nothing\npvecon --errorlog        show the last setup error\npvecon --wpm [N]         set human typing speed N wpm for paced runs (no N shows it; unset = random 50-80 each run)\npvecon --logout          forget the saved Proxmox ticket\npvecon --uninstall       remove pvecon itself from this machine (script, ticket, history lines)\nPVE_HOST=10.111.1.6 pvecon ...   use the second Proxmox\n(every run also strips pvecon's own lines and any PVE_HOST/PVE_USER exports from this machine's bash history)")
         return
     if "--errorlog" in arguments:
         showErrorLog()
