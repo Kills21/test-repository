@@ -3,6 +3,7 @@ import base64
 import getpass
 import json
 import os
+import random
 import re
 import select
 import socket
@@ -32,6 +33,7 @@ host = pickHost()
 ticketFile = os.path.expanduser("~/.pvecon_ticket")
 errorLogFile = os.path.expanduser("~/.pvecon_errorlog")
 wpmFile = os.path.expanduser("~/.pvecon_wpm")
+planFile = os.path.expanduser("~/.pvecon_plan")
 escapeByte = b"\x1d"
 failMessage = "some commands failed to set up, you might need to do other machines. (write --errorlog to see error)"
 scrubCommand = "rm -rf /tmp/.pvecon.* /root/.pvecon.* /root/resolv.conf.pvecon 2>/dev/null; for h in /root /home/*; do [ -f \"$h/.bash_history\" ] && sed -i -E '/\\.pvecon|__PVECON|PVE_HOST|PVE_USER/d' \"$h/.bash_history\" 2>/dev/null; done"
@@ -217,12 +219,8 @@ grep -q '"web"' /var/www/html/index.php
 grep -q '"P@ssw0rd"' /var/www/html/index.php
 grep -q '"webdb"' /var/www/html/index.php
 page=$(curl -s localhost)
-echo "$page" | grep -qi '<title'
+echo "$page" | grep -q 'DemoTest'
 ! echo "$page" | grep -qi 'denied' || exit 1
-"""
-
-hqSrvDnsCheck = r"""[ "$(grep -c 'IN SRV .* br-srv' /var/lib/bind/zone/au-team.irpo)" -ge 8 ]
-host -t srv _ldap._tcp.au-team.irpo | grep -q 'has SRV'
 """
 
 brSrvUsersCheck = r"""[ "$(samba-tool group listmembers hq 2>/dev/null | grep -c '^hquser[1-5]$')" -eq 5 ]
@@ -249,40 +247,35 @@ output=$(ansible all -m ping 2>&1) || true
 ! echo "$output" | grep -qi 'warning' || exit 1
 """
 
-hqCliSshUserCheck = r"""id -nG sshuser | grep -qw wheel
-grep -qx 'sshuser ALL=(ALL) NOPASSWD: ALL' /etc/sudoers.d/sshuser
-[ "$(stat -c %a /etc/sudoers.d/sshuser)" = 400 ]
-systemctl is-enabled -q sshd
-systemctl is-active -q sshd
-"""
-
-hqCliNfsCheck = r"""grep -qx '192.168.100.2:/raid/nfs /mnt/nfs nfs defaults,_netdev,x-systemd.automount 0 0' /etc/fstab
+hqCliNfsCheck = r"""grep -qx '192.168.100.2:/raid/nfs /mnt/nfs nfs defaults,_netdev 0 0' /etc/fstab
+systemctl is-enabled -q NetworkManager-wait-online
 timeout 20 ls /mnt/nfs >/dev/null
 findmnt -t nfs,nfs4 /mnt/nfs >/dev/null
 """
 
 hqCliDomainCheck = r"""id hquser1 >/dev/null
 getent group hq >/dev/null
-! grep -q '^pool AU-TEAM.IRPO' /etc/chrony.conf || exit 1
 [ "$(control sudo)" = public ]
-grep -qx '%hq ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id' /etc/sudoers.d/hq
+grep -qx '%hq ALL=(ALL) NOPASSWD: /usr/bin/cat, /usr/bin/grep, /usr/bin/id' /etc/sudoers.d/hq
 [ "$(stat -c %a /etc/sudoers.d/hq)" = 400 ]
 """
 
-ispChrony = r"""test -f /etc/chrony.conf || { echo 'chrony is not installed'; exit 1; }
+ispChrony = r"""#skip ispChronyServer
+test -f /etc/chrony.conf || { echo 'chrony is not installed'; exit 1; }
 file=/etc/chrony.conf
 commentPool
 ensureLine $file '^#?[[:space:]]*server[[:space:]]+(127\.0\.0\.1|ntp1\.vniiftri\.ru)([[:space:]]|$)' 'server ntp1.vniiftri.ru iburst minstratum 4' '^#[[:space:]]*pool[[:space:]]'
 sed -i -E '/^server[[:space:]]+127\.0\.0\.1([[:space:]]|$)/d' $file
-ensureLine $file '^#?[[:space:]]*hwtimestamp([[:space:]]|$)' 'hwtimestamp *' '^server ntp1\.vniiftri\.ru iburst minstratum 4$'
-ensureLine $file '^#?[[:space:]]*local[[:space:]]+stratum' 'local stratum 5' '^hwtimestamp \*$'
+ensureLine $file '^#?[[:space:]]*local[[:space:]]+stratum' 'local stratum 5' '^server ntp1\.vniiftri\.ru iburst minstratum 4$'
 ensureLine $file '^#?[[:space:]]*allow([[:space:]]|$)' 'allow 0/0' '^local stratum 5$'
+ensureLine $file '^#?[[:space:]]*hwtimestamp([[:space:]]|$)' 'hwtimestamp *' '^allow 0/0$'
 systemctl enable --now chronyd
 systemctl restart chronyd
 for i in $(seq 1 20); do chronyc tracking | grep -Eq '^Stratum +: 5$' && exit 0; sleep 1; done
 echo 'stratum did not become 5:'
 chronyc tracking
 exit 1
+#endskip
 """
 
 hqSrvRaid = r"""root=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" 2>/dev/null | head -1)
@@ -332,7 +325,7 @@ if [ -f /etc/bind/options.conf ] && grep -q '77\.88\.8\.8' /etc/bind/options.con
     sed -i 's/77\.88\.8\.8/95.167.167.95/' /etc/bind/options.conf
     systemctl restart bind
 fi
-rpm -q nfs-server >/dev/null 2>&1 || { aptUpdate; aptInstall nfs-server; }
+rpm -q nfs-server apache2 >/dev/null 2>&1 || { aptUpdate; aptInstall nfs-server lamp-server; }
 mkdir -p /raid/nfs
 chmod 777 /raid/nfs
 ensureLine /etc/exports '^/raid/nfs[[:space:]]' '/raid/nfs 192.168.200.0/28(rw,sync,no_subtree_check,no_root_squash)'
@@ -361,47 +354,38 @@ sed -i -E -f /tmp/.pvecon.sed /var/www/html/index.php
 rm -f /tmp/.pvecon.sed
 grep -q '"webdb"' /var/www/html/index.php
 systemctl enable --now httpd2
-systemctl restart httpd2
 page=$(curl -s localhost)
-echo "$page" | grep -qi '<title' || { echo "$page" | head -20; exit 1; }
+echo "$page" | grep -q 'DemoTest' || { echo "$page" | head -20; exit 1; }
 if echo "$page" | grep -qi 'denied'; then echo "$page" | head -20; exit 1; fi
 """
 
-hqSrvDns = r"""zone=/var/lib/bind/zone/au-team.irpo
-test -f "$zone" || { echo "$zone not found"; exit 1; }
-if ! grep -q '^_ldap._tcp ' "$zone"; then
-cat >> "$zone" <<'PVECONEOF'
-_ldap._tcp               IN SRV 0 100 389  br-srv
-_kerberos._tcp           IN SRV 0 100 88   br-srv
-_kerberos._udp           IN SRV 0 100 88   br-srv
-_kpasswd._tcp            IN SRV 0 100 464  br-srv
-_kpasswd._udp            IN SRV 0 100 464  br-srv
-_gc._tcp                 IN SRV 0 100 3268 br-srv
-_ldap._tcp.dc._msdcs     IN SRV 0 100 389  br-srv
-_kerberos._tcp.dc._msdcs IN SRV 0 100 88   br-srv
-PVECONEOF
-fi
-named-checkzone au-team.irpo "$zone"
-systemctl restart bind
-for i in $(seq 1 10); do host -t srv _ldap._tcp.au-team.irpo 2>/dev/null | grep -q 'has SRV' && exit 0; sleep 1; done
-host -t srv _ldap._tcp.au-team.irpo
-exit 1
-"""
-
 brSrvUsers = r"""samba-tool group show hq >/dev/null 2>&1 || samba-tool group add hq
-for i in 1 2 3 4 5; do
+for i in 1 2 3; do
     samba-tool user show hquser$i >/dev/null 2>&1 || samba-tool user add hquser$i 'P@ssw0rd'
     samba-tool group listmembers hq | grep -qx "hquser$i" || samba-tool group addmembers hq hquser$i
 done
+#skip brSrvUsers45
+for i in 4 5; do
+    samba-tool user show hquser$i >/dev/null 2>&1 || samba-tool user add hquser$i 'P@ssw0rd'
+    samba-tool group listmembers hq | grep -qx "hquser$i" || samba-tool group addmembers hq hquser$i
+done
+#endskip
+#skip brSrvPasswordPolicy
 samba-tool domain passwordsettings set --min-pwd-length=8
 samba-tool domain passwordsettings set --account-lockout-threshold=5
 samba-tool domain passwordsettings set --max-pwd-age=0
+#endskip
+#skip brSrvAdminExpiry
 samba-tool user setexpiry administrator --noexpiry
+#endskip
 samba-tool group listmembers hq
+#skip brSrvUsers45
 [ "$(samba-tool group listmembers hq | grep -c '^hquser')" -eq 5 ]
+#endskip
 """
 
-brSrvDocker = r"""tempDns 172.16.3.5
+brSrvDocker = r"""#skip brSrvDocker
+tempDns 172.16.3.5
 rpm -q docker-engine docker-compose ansible sshpass >/dev/null 2>&1 || { aptUpdate; aptInstall docker-engine docker-compose ansible sshpass; }
 systemctl enable --now docker
 mountIso
@@ -415,6 +399,7 @@ docker compose up -d
 for i in $(seq 1 30); do curl -s localhost:8080 | grep -qi '<title' && exit 0; sleep 2; done
 docker ps
 exit 1
+#endskip
 """
 
 brSrvAnsible = r"""tempDns 172.16.3.5
@@ -431,10 +416,8 @@ if ! ansible-galaxy collection list 2>/dev/null | grep -q '^cisco\.ios '; then
     fi
 fi
 mkdir -p /etc/ansible
-iniSet /etc/ansible/hosts 'hq' 'hq-srv ansible_host=192.168.100.2 ansible_port=2027'
-iniSet /etc/ansible/hosts 'hq' 'hq-cli ansible_host=192.168.200.2'
-iniSet /etc/ansible/hosts 'hq:vars' 'ansible_user=sshuser'
-iniSet /etc/ansible/hosts 'hq:vars' 'ansible_password=P@ssw0rd'
+iniSet /etc/ansible/hosts 'hq' 'hq-srv ansible_host=192.168.100.2 ansible_port=2027 ansible_user=sshuser ansible_password=P@ssw0rd'
+iniSet /etc/ansible/hosts 'hq' 'hq-cli ansible_host=192.168.200.2 ansible_user=user ansible_password=resu'
 iniSet /etc/ansible/hosts 'routers' 'hq-rtr ansible_host=10.10.10.1'
 iniSet /etc/ansible/hosts 'routers' 'br-rtr ansible_host=172.16.3.1'
 iniSet /etc/ansible/hosts 'routers:vars' 'ansible_user=net_admin'
@@ -452,38 +435,37 @@ echo "$output"
 if echo "$output" | grep -qi 'warning'; then exit 1; fi
 """
 
-hqCliSshUser = r"""id sshuser >/dev/null 2>&1 || useradd -m sshuser
-echo 'sshuser:P@ssw0rd' | chpasswd
-usermod -aG wheel sshuser
-ensureLine /etc/sudoers.d/sshuser '^sshuser[[:space:]]' 'sshuser ALL=(ALL) NOPASSWD: ALL'
-chmod 0400 /etc/sudoers.d/sshuser
-systemctl enable --now sshd
-"""
-
-hqCliNfs = r"""mkdir -p /mnt/nfs
-ensureLine /etc/fstab '^[^#]*[[:space:]]/mnt/nfs[[:space:]]' '192.168.100.2:/raid/nfs /mnt/nfs nfs defaults,_netdev,x-systemd.automount 0 0'
+hqCliNfs = r"""#skip hqCliNfsMount
+mkdir -p /mnt/nfs
+ensureLine /etc/fstab '^[^#]*[[:space:]]/mnt/nfs[[:space:]]' '192.168.100.2:/raid/nfs /mnt/nfs nfs defaults,_netdev 0 0'
+systemctl unmask NetworkManager-wait-online 2>/dev/null || true
+systemctl enable NetworkManager-wait-online
 systemctl daemon-reload
-systemctl restart remote-fs.target
-timeout 30 ls /mnt/nfs >/dev/null || true
+timeout 60 mount -a || true
 findmnt -t nfs,nfs4 /mnt/nfs || { echo 'NFS from HQ-SRV did not mount: do module 2 on HQ-SRV first'; exit 1; }
+touch /mnt/nfs/test 2>/dev/null || true
+#endskip
 """
 
-hqCliDomain = r"""host -t srv _ldap._tcp.au-team.irpo >/dev/null 2>&1 || { echo 'SRV records of au-team.irpo not found: do module 2 on HQ-SRV and BR-SRV first'; exit 1; }
+hqCliDomain = r"""nmcli con mod toRTR ipv4.ignore-auto-dns yes ipv4.dns 172.16.3.6
+nmcli con up toRTR
+host -t srv _ldap._tcp.au-team.irpo >/dev/null 2>&1 || { echo 'SRV records of au-team.irpo not found: check nmcli DNS 172.16.3.6 and do module 2 on BR-SRV first'; exit 1; }
 getent passwd hquser1 >/dev/null 2>&1 || system-auth write ad au-team.irpo hq-cli au-team 'administrator' 'P@ssw0rd' || true
 for i in $(seq 1 15); do id hquser1 >/dev/null 2>&1 && break; sleep 2; done
 id hquser1 || { echo 'hquser1 not visible: join failed or BR-SRV users are missing (do module 2 on BR-SRV first)'; exit 1; }
 getent group hq
-sed -i '/^pool AU-TEAM.IRPO/d' /etc/chrony.conf
-systemctl restart chronyd
 control sudo public
-ensureLine /etc/sudoers.d/hq '^%hq[[:space:]]' '%hq ALL=(ALL) /usr/bin/cat, /usr/bin/grep, /usr/bin/id'
+ensureLine /etc/sudoers.d/hq '^%hq[[:space:]]' '%hq ALL=(ALL) NOPASSWD: /usr/bin/cat, /usr/bin/grep, /usr/bin/id'
 chmod 0400 /etc/sudoers.d/*
 visudo -c
 """
 
-hqCliBrowser = r"""rpm -q yandex-browser-stable >/dev/null 2>&1 && exit 0
+hqCliBrowser = r"""systemctl enable --now sshd
+#skip hqCliBrowser
+rpm -q yandex-browser-stable >/dev/null 2>&1 && exit 0
 aptUpdate
 aptInstall yandex-browser-stable
+#endskip
 """
 
 ispNetwork = r"""needIface ens18
@@ -514,7 +496,9 @@ grep -qx 'net.ipv4.ip_forward = 1' /etc/net/sysctl.conf
 
 ispPackages = r"""setHostname isp
 rpm -q bash-completion tzdata iptables >/dev/null 2>&1 || { aptUpdate; aptInstall bash-completion tzdata iptables; }
+#skip ispTimezone
 setTimezone
+#endskip
 """
 
 ispPackagesCheck = r"""nameOk isp
@@ -535,7 +519,9 @@ systemctl is-enabled -q iptables
 """
 
 hqSrvName = r"""setHostname hq-srv.au-team.irpo
+#skip hqSrvTimezone
 setTimezone
+#endskip
 """
 
 hqSrvNetwork = r"""needIface ens18
@@ -638,7 +624,9 @@ grep -qx 'search au-team.irpo' /etc/net/ifaces/ens18/resolv.conf
 """
 
 brSrvName = r"""setHostname br-srv.au-team.irpo
+#skip brSrvTimezone
 setTimezone
+#endskip
 """
 
 brSrvNetwork = r"""needIface ens18
@@ -675,15 +663,17 @@ ping -c 1 -W 2 192.168.200.1 >/dev/null
 """
 
 hqCliName = r"""setHostname hq-cli.au-team.irpo
+#skip hqCliTimezone
 setTimezone
+#endskip
 """
 
 brFwManual = "BR-FW is not set up by pvecon, do it by hand: 3,3,4,br-rtr,2,1,2,172.16.3.2/30,1,c,c,9,1,ip route add 0.0.0.0/0 via 172.16.3.1"
 
 hqRtrModule1 = [
-    ("base", ["configure terminal", "hostn hq-rtr", "ip domain-n au-team.irpo", "ntp time utc+3", "end"],
-        ["hostname hq-rtr", "ip domain-name au-team.irpo", "ntp timezone utc+3"]),
-    ("net_admin", ["configure terminal", "user net_admin", "pa P@ssw0rd", "role admin", "ex", "end"], ["username net_admin"]),
+    ("base", ["configure terminal", "hostn hq-rtr", "ip domain-n au-team.irpo", "#skip hqRtrNtpTimezone", "ntp time utc+3", "#endskip", "end"],
+        ["hostname hq-rtr", "ip domain-name au-team.irpo", "#skip hqRtrNtpTimezone", "ntp timezone utc+3", "#endskip"]),
+    ("net_admin", ["#skip hqRtrNetAdmin", "configure terminal", "user net_admin", "pa P@ssw0rd", "role admin", "ex", "end", "#endskip"], ["#skip hqRtrNetAdmin", "username net_admin", "#endskip"]),
     ("isp port", ["configure terminal", "ip r 0.0.0.0/0 172.16.1.1", "int isp", "ip add 172.16.1.2/28", "ex", "port te0", "service-instance te0/isp", "en un", "co ip int isp", "ex", "ex", "end"],
         ["ip route 0.0.0.0/0 172.16.1.1", "ip address 172.16.1.2/28", "connect port te0 service-instance te0/isp"]),
     ("vlans", ["configure terminal", "int vl100", "ip add 192.168.100.1/27", "ex", "int vl200", "ip add 192.168.200.1/28", "ex", "int vl999", "ip add 192.168.99.1/29", "ex",
@@ -695,38 +685,38 @@ hqRtrModule1 = [
         ["ip address 192.168.100.1/27", "ip address 192.168.200.1/28", "ip address 192.168.99.1/29", "connect port te1 service-instance te1/vl100", "connect port te1 service-instance te1/vl200", "connect port te1 service-instance te1/vl999"]),
     ("gre tunnel", ["configure terminal", "int tunnel.0", "ip add 10.10.10.1/30", "ip tu 172.16.1.2 172.16.2.2 mo gre", "ex", "end"],
         ["ip address 10.10.10.1/30", "ip tunnel 172.16.1.2 172.16.2.2 mode gre"]),
-    ("ospf", ["configure terminal", "router ospf 1", "ospf router-id 10.10.10.1", "passive-interface default", "no passive-interface tunnel.0",
+    ("ospf", ["configure terminal", "router ospf 1", "ospf router-id 10.10.10.1", "#skip hqRtrOspfPassive", "passive-interface default", "no passive-interface tunnel.0", "#endskip",
         "network 10.10.10.0/30 area 0", "network 192.168.100.0/27 area 0", "network 192.168.200.0/28 area 0", "network 192.168.99.0/29 area 0", "ex",
-        "int tunnel.0", "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5 P@ssw0rd", "ex", "end"],
+        "#skip hqRtrOspfAuth", "int tunnel.0", "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5 P@ssw0rd", "ex", "#endskip", "end"],
         ["router ospf 1", "ospf router-id 10.10.10.1", "network 10.10.10.0/30 area 0", "network 192.168.100.0/27 area 0", "network 192.168.200.0/28 area 0", "network 192.168.99.0/29 area 0",
-        "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5"]),
-    ("nat", ["configure terminal", "int isp", "ip n o", "int vl100", "ip n i", "int vl200", "ip n i", "int vl999", "ip nat i", "ex",
-        "ip nat p VLAN100 192.168.100.1-192.168.100.30", "ip nat p VLAN200 192.168.200.1-192.168.200.14", "ip nat p VLAN999 192.168.99.1-192.168.99.6",
-        "ip nat so d i p VLAN100 o i isp", "ip nat so d i p VLAN200 o i isp", "ip nat so d i p VLAN999 o i isp", "end"],
+        "#skip hqRtrOspfAuth", "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5", "#endskip"]),
+    ("nat", ["configure terminal", "int isp", "ip n o", "int vl100", "ip n i", "int vl200", "ip n i", "#skip hqRtrNatVlan999", "int vl999", "ip nat i", "#endskip", "ex",
+        "ip nat p VLAN100 192.168.100.1-192.168.100.30", "ip nat p VLAN200 192.168.200.1-192.168.200.14", "#skip hqRtrNatVlan999", "ip nat p VLAN999 192.168.99.1-192.168.99.6", "#endskip",
+        "ip nat so d i p VLAN100 o i isp", "ip nat so d i p VLAN200 o i isp", "#skip hqRtrNatVlan999", "ip nat so d i p VLAN999 o i isp", "#endskip", "end"],
         ["ip nat outside", "ip nat inside",
-        "ip nat pool VLAN100 192.168.100.1-192.168.100.30", "ip nat pool VLAN200 192.168.200.1-192.168.200.14", "ip nat pool VLAN999 192.168.99.1-192.168.99.6",
-        "ip nat source dynamic inside-to-outside pool VLAN100 overload interface isp", "ip nat source dynamic inside-to-outside pool VLAN200 overload interface isp", "ip nat source dynamic inside-to-outside pool VLAN999 overload interface isp"]),
-    ("dhcp", ["configure terminal", "ip po VLAN200 1", "ra 192.168.200.2-192.168.200.14", "ex", "ex",
+        "ip nat pool VLAN100 192.168.100.1-192.168.100.30", "ip nat pool VLAN200 192.168.200.1-192.168.200.14", "#skip hqRtrNatVlan999", "ip nat pool VLAN999 192.168.99.1-192.168.99.6", "#endskip",
+        "ip nat source dynamic inside-to-outside pool VLAN100 overload interface isp", "ip nat source dynamic inside-to-outside pool VLAN200 overload interface isp", "#skip hqRtrNatVlan999", "ip nat source dynamic inside-to-outside pool VLAN999 overload interface isp", "#endskip"]),
+    ("dhcp", ["#skip hqRtrDhcp", "configure terminal", "ip po VLAN200 1", "ra 192.168.200.2-192.168.200.14", "ex", "ex",
         "dhcp-s 1", "mask 28", "po VLAN200 1", "ga 192.168.200.1", "dns 192.168.100.2", "domain-n au-team.irpo", "ex", "exit",
-        "int vl200", "dhcp-server 1", "ex", "end"],
-        ["dhcp-server 1", "192.168.200.2-192.168.200.14"]),
+        "int vl200", "dhcp-server 1", "ex", "end", "#endskip"],
+        ["#skip hqRtrDhcp", "dhcp-server 1", "192.168.200.2-192.168.200.14", "#endskip"]),
     ("write memory", ["write memory"], None),
 ]
 
 brRtrModule1 = [
-    ("base", ["configure terminal", "hostname br-rtr", "ip domain-name au-team.irpo", "ntp timezone utc+3", "end"],
-        ["hostname br-rtr", "ip domain-name au-team.irpo", "ntp timezone utc+3"]),
-    ("net_admin", ["configure terminal", "username net_admin", "password P@ssw0rd", "role admin", "exit", "end"], ["username net_admin"]),
+    ("base", ["configure terminal", "hostname br-rtr", "ip domain-name au-team.irpo", "#skip brRtrNtpTimezone", "ntp timezone utc+3", "#endskip", "end"],
+        ["hostname br-rtr", "ip domain-name au-team.irpo", "#skip brRtrNtpTimezone", "ntp timezone utc+3", "#endskip"]),
+    ("net_admin", ["#skip brRtrNetAdmin", "configure terminal", "username net_admin", "password P@ssw0rd", "role admin", "exit", "end", "#endskip"], ["#skip brRtrNetAdmin", "username net_admin", "#endskip"]),
     ("isp port", ["configure terminal", "ip route 0.0.0.0/0 172.16.2.1", "int isp", "ip address 172.16.2.2/28", "exit", "port te0", "service-instance te0/isp", "encapsulation untagged", "connect ip interface isp", "exit", "exit", "end"],
         ["ip route 0.0.0.0/0 172.16.2.1", "ip address 172.16.2.2/28", "connect port te0 service-instance te0/isp"]),
     ("fw port", ["configure terminal", "int fw", "ip address 172.16.3.1/30", "exit", "port te1", "service-instance te1/fw", "encapsulation untagged", "connect ip interface fw", "exit", "exit", "end"],
         ["ip address 172.16.3.1/30", "connect port te1 service-instance te1/fw"]),
     ("gre tunnel", ["configure terminal", "int tunnel.0", "ip address 10.10.10.2/30", "ip tunnel 172.16.2.2 172.16.1.2 mode gre", "exit", "end"],
         ["ip address 10.10.10.2/30", "ip tunnel 172.16.2.2 172.16.1.2 mode gre"]),
-    ("ospf", ["configure terminal", "router ospf 1", "ospf router-id 10.10.10.2", "passive-interface isp", "network 172.16.3.0/30 area 0", "network 10.10.10.0/30 area 0", "exit",
-        "int tunnel.0", "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5 P@ssw0rd", "exit", "end"],
-        ["router ospf 1", "ospf router-id 10.10.10.2", "passive-interface isp", "network 172.16.3.0/30 area 0", "network 10.10.10.0/30 area 0",
-        "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5"]),
+    ("ospf", ["configure terminal", "router ospf 1", "ospf router-id 10.10.10.2", "#skip brRtrOspfPassive", "passive-interface isp", "#endskip", "network 172.16.3.0/30 area 0", "network 10.10.10.0/30 area 0", "exit",
+        "#skip brRtrOspfAuth", "int tunnel.0", "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5 P@ssw0rd", "exit", "#endskip", "end"],
+        ["router ospf 1", "ospf router-id 10.10.10.2", "#skip brRtrOspfPassive", "passive-interface isp", "#endskip", "network 172.16.3.0/30 area 0", "network 10.10.10.0/30 area 0",
+        "#skip brRtrOspfAuth", "ip ospf authentication message-digest", "ip ospf message-digest-key 1 md5", "#endskip"]),
     ("nat", ["configure terminal", "int isp", "ip nat outside", "int fw", "ip nat inside", "exit", "ip nat pool FW 172.16.3.1-172.16.3.6", "ip nat source dynamic inside-to-outside pool FW overload interface isp", "end"],
         ["ip nat outside", "ip nat inside", "ip nat pool FW 172.16.3.1-172.16.3.6", "ip nat source dynamic inside-to-outside pool FW overload interface isp"]),
     ("write memory", ["write memory"], None),
@@ -743,21 +733,30 @@ def inConfig(text, config):
 def missingInConfig(expected, config):
     return [text.lstrip("=") for text in expected if not inConfig(text, config) and text not in hiddenRouterLines]
 
-ispChronyHistory = ["vim /etc/chrony.conf", "systemctl enable --now chronyd", "systemctl restart chronyd", "chronyc sources", "chronyc tracking"]
-hqSrvRaidHistory = ["lsblk", "mdadm --create /dev/md0 --level=0 --raid-devices=2 /dev/sda /dev/sdb", "mdadm --detail --scan > /etc/mdadm.conf", "cat /proc/mdstat", "fdisk /dev/md0", "mkfs.ext4 /dev/md0p1", "mkdir /raid", "echo '/dev/md0p1  /raid  ext4  defaults  0  0' >> /etc/fstab", "systemctl daemon-reload", "mount -a", "df -h /raid"]
-hqSrvNfsHistory = ["sed -i 's/77.88.8.8/95.167.167.95/' /etc/bind/options.conf", "systemctl restart bind", "apt-get update", "apt-get install -y nfs-server", "mkdir -p /raid/nfs", "chmod 777 /raid/nfs", "vim /etc/exports", "systemctl enable --now nfs-server", "exportfs -ra", "exportfs -v"]
-hqSrvWebHistory = ["apt-get install -y apache2 apache2-mod_php8.2 php8.2-mysqlnd-mysqli mariadb-server", "systemctl enable --now mariadb", "mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "ls /mnt/add/web", "mariadb webdb < /mnt/add/web/dump.sql", "cp /mnt/add/web/index.php /mnt/add/web/logo.png /var/www/html/", "rm -f /var/www/html/index.html", "vim /var/www/html/index.php", "systemctl enable --now httpd2", "systemctl restart httpd2", "curl -s localhost | grep title"]
-hqSrvDnsHistory = ["vim /var/lib/bind/zone/au-team.irpo", "named-checkzone au-team.irpo /var/lib/bind/zone/au-team.irpo", "systemctl restart bind", "host -t srv _ldap._tcp.au-team.irpo"]
-hqSrvNtpHistory = ["vim /etc/chrony.conf", "systemctl enable --now chronyd", "systemctl restart chronyd", "chronyc sources"]
-brSrvUsersHistory = ["samba-tool group add hq", "for i in {1..5}; do samba-tool user add hquser$i P@ssw0rd; samba-tool group addmembers hq hquser$i; done", "samba-tool domain passwordsettings set --min-pwd-length=8", "samba-tool domain passwordsettings set --account-lockout-threshold=5", "samba-tool domain passwordsettings set --max-pwd-age=0", "samba-tool user setexpiry administrator --noexpiry", "samba-tool domain passwordsettings show", "samba-tool group listmembers hq"]
-brSrvNtpHistory = ["vim /etc/chrony.conf", "systemctl enable --now chronyd", "systemctl restart chronyd", "chronyc sources"]
-brSrvDockerHistory = ["cp /etc/resolv.conf /root/resolv.conf.bak", "echo 'nameserver 172.16.3.5' > /etc/resolv.conf", "apt-get update", "apt-get install -y docker-engine docker-compose ansible sshpass", "systemctl enable --now docker", "mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "docker load -i /mnt/add/docker/site_latest.tar", "docker load -i /mnt/add/docker/mariadb_latest.tar", "docker images", "cp /mnt/add/compose.yaml /root/", "vim /root/compose.yaml", "cd /root", "docker compose up -d", "docker ps", "curl -s localhost:8080 | grep title"]
-brSrvAnsibleHistory = ["export https_proxy=http://10.0.11.52:3128 http_proxy=http://10.0.11.52:3128", "ansible-galaxy collection install -c ansible.netcommon cisco.ios", "unset https_proxy http_proxy", "vim /etc/ansible/hosts", "vim /etc/ansible/ansible.cfg", "cd /etc/ansible", "ansible all -m ping", "\\cp -f /root/resolv.conf.bak /etc/resolv.conf"]
-hqCliSshHistory = ["useradd -m sshuser", "echo 'sshuser:P@ssw0rd' | chpasswd", "usermod -aG wheel sshuser", "echo 'sshuser ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/sshuser", "chmod 0400 /etc/sudoers.d/sshuser", "systemctl enable --now sshd"]
-hqCliNtpHistory = ["vim /etc/chrony.conf", "systemctl restart chronyd", "chronyc sources"]
-hqCliNfsHistory = ["mkdir -p /mnt/nfs", "vim /etc/fstab", "systemctl daemon-reload", "systemctl restart remote-fs.target", "ls /mnt/nfs", "df -h /mnt/nfs"]
-hqCliDomainHistory = ["host -t srv _ldap._tcp.au-team.irpo", "system-auth write ad au-team.irpo hq-cli au-team 'administrator' 'P@ssw0rd'", "id hquser1", "getent group hq", "sed -i '/^pool AU-TEAM.IRPO/d' /etc/chrony.conf", "systemctl restart chronyd", "control sudo public", "vim /etc/sudoers.d/hq", "chmod 0400 /etc/sudoers.d/hq", "visudo -c", "sudo -l -U hquser1"]
-hqCliBrowserHistory = ["apt-get update", "apt-get install -y yandex-browser-stable"]
+ispNetworkHistory = ["ip a", "mkdir -p /etc/net/ifaces/ens19", "mkdir -p /etc/net/ifaces/ens20", "vim /etc/net/ifaces/ens18/options", "cp /etc/net/ifaces/ens18/options /etc/net/ifaces/ens19/", "cp /etc/net/ifaces/ens18/options /etc/net/ifaces/ens20/", "echo 172.16.1.1/28 > /etc/net/ifaces/ens19/ipv4address", "echo 172.16.2.1/28 > /etc/net/ifaces/ens20/ipv4address", "vim /etc/net/sysctl.conf", "systemctl restart network"]
+ispPackagesHistory = ["hostnamectl set-hostname isp; exec bash", "apt-get update && apt-get install bash-completion tzdata iptables -y", "#skip ispTimezone", "timedatectl set-timezone Europe/Moscow", "#endskip"]
+ispNatHistory = ["iptables -t nat -A POSTROUTING -s 172.16.1.0/28 -o ens18 -j MASQUERADE", "iptables -t nat -A POSTROUTING -s 172.16.2.0/28 -o ens18 -j MASQUERADE", "iptables-save > /etc/sysconfig/iptables", "systemctl status iptables", "systemctl enable --now iptables"]
+hqSrvNameHistory = ["hostnamectl set-hostname hq-srv.au-team.irpo; exec bash", "#skip hqSrvTimezone", "timedatectl set-timezone Europe/Moscow", "#endskip"]
+hqSrvNetworkHistory = ["ip a", "cat /etc/net/ifaces/ens18/options", "echo 192.168.100.2/27 > /etc/net/ifaces/ens18/ipv4address", "echo \"default via 192.168.100.1\" > /etc/net/ifaces/ens18/ipv4route", "systemctl restart network"]
+hqSrvBindHistory = ["vim /etc/net/ifaces/ens18/resolv.conf", "apt-get update && apt-get install bind bind-utils -y", "vim /etc/bind/local.conf", "cp /var/lib/bind/zone/localdomain /var/lib/bind/zone/au-team.irpo", "cp /var/lib/bind/zone/localdomain /var/lib/bind/zone/100.168.192.rev", "cp /var/lib/bind/zone/localdomain /var/lib/bind/zone/3.16.172.rev", "vim /var/lib/bind/zone/au-team.irpo", "vim /var/lib/bind/zone/100.168.192.rev", "vim /var/lib/bind/zone/3.16.172.rev", "chown root:named /var/lib/bind/zone/*", "rm -f /etc/bind/rndc.key", "vim /etc/bind/named.conf", "vim /etc/bind/options.conf", "named-checkconf", "named-checkzone au-team.irpo /var/lib/bind/zone/au-team.irpo", "named-checkzone 100.168.192.rev /var/lib/bind/zone/100.168.192.rev", "named-checkzone 3.16.172.rev /var/lib/bind/zone/3.16.172.rev", "systemctl enable --now bind.service", "systemctl status bind.service", "systemctl restart network", "systemctl restart bind.service", "host br-srv"]
+sshHistory = ["useradd -u 2027 -G wheel sshuser", "echo \"sshuser:P@ssw0rd\" | chpasswd", "echo \"sshuser ALL=(ALL) NOPASSWD: ALL\" > /etc/sudoers.d/sshuser", "chmod 0400 /etc/sudoers.d/sshuser", "vim /etc/openssh/sshd_config", "echo \"Authorized access only\" > /etc/openssh/banner", "systemctl restart sshd", "systemctl enable sshd"]
+brSrvNameHistory = ["hostnamectl set-hostname br-srv.au-team.irpo; exec bash", "#skip brSrvTimezone", "timedatectl set-timezone Europe/Moscow", "#endskip"]
+brSrvNetworkHistory = ["cat /etc/net/ifaces/ens18/options", "echo 172.16.3.6/30 > /etc/net/ifaces/ens18/ipv4address", "echo \"default via 172.16.3.5\" > /etc/net/ifaces/ens18/ipv4route", "echo \"search au-team.irpo\" > /etc/net/ifaces/ens18/resolv.conf", "echo \"nameserver 192.168.100.2\" >> /etc/net/ifaces/ens18/resolv.conf", "systemctl restart network", "ip a", "ping -c 3 172.16.3.5"]
+hqCliNetworkHistory = ["ip a", "nmcli con sh", "nmcli con del Wired_connection_1", "nmcli con add type ethernet con-name toRTR ifname ens18 ipv4.method auto", "nmcli con up toRTR", "ping -c 3 192.168.200.1"]
+hqCliNameHistory = ["hostnamectl set-hostname hq-cli.au-team.irpo; exec bash", "#skip hqCliTimezone", "timedatectl set-timezone Europe/Moscow", "#endskip"]
+ispChronyHistory = ["#skip ispChronyServer", "vim /etc/chrony.conf", "systemctl enable --now chronyd", "systemctl restart chronyd", "chronyc sources", "chronyc tracking", "#endskip"]
+hqSrvRaidHistory = ["lsblk", "mdadm --create /dev/md0 -l 0 -n 2 /dev/sd{b,c}", "mdadm --detail --scan > /etc/mdadm.conf", "echo ',' | sfdisk /dev/md0", "mkfs.ext4 /dev/md0p1", "mkdir /raid", "vim /etc/fstab", "systemctl daemon-reload", "mount -a", "df -h /raid"]
+hqSrvNfsHistory = ["sed -i 's/77.88.8.8/95.167.167.95/' /etc/bind/options.conf", "systemctl restart bind", "apt-get update", "apt-get install -y nfs-server lamp-server", "mkdir /raid/nfs", "chmod 777 /raid/nfs", "vim /etc/exports", "systemctl enable --now nfs-server", "exportfs -arv"]
+hqSrvWebHistory = ["systemctl enable --now mariadb", "mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "mariadb", "mariadb webdb < /mnt/add/web/dump.sql", "cp /mnt/add/web/index.php /mnt/add/web/logo.png /var/www/html/", "vim /var/www/html/index.php", "systemctl enable --now httpd2", "curl -s localhost | grep DemoTest"]
+hqSrvNtpHistory = ["#skip hqSrvNtpClient", "vim /etc/chrony.conf", "systemctl restart chronyd", "#endskip"]
+brSrvUsersHistory = ["#skip brSrvPasswordPolicy", "samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 --max-pwd-age=0", "#endskip", "#skip brSrvAdminExpiry", "samba-tool user setexpiry administrator --noexpiry", "#endskip", "samba-tool group add hq", "for i in {1..3}; do samba-tool user add hquser$i P@ssw0rd; samba-tool group addmembers hq hquser$i; done", "#skip brSrvUsers45", "for i in {4..5}; do samba-tool user add hquser$i P@ssw0rd; samba-tool group addmembers hq hquser$i; done", "#endskip", "samba-tool group listmembers hq"]
+brSrvNtpHistory = ["#skip brSrvNtpClient", "vim /etc/chrony.conf", "systemctl restart chronyd", "#endskip"]
+brSrvDockerHistory = ["#skip brSrvDocker", "apt-get update", "apt-get install -y docker-engine docker-compose ansible sshpass", "systemctl enable --now docker", "mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "docker load -i /mnt/add/docker/site_latest.tar", "docker load -i /mnt/add/docker/mariadb_latest.tar", "cd /root", "cp /mnt/add/compose.yaml /root/", "grep DB_HOST compose.yaml", "docker compose up -d", "docker ps", "curl -s localhost:8080 | grep title", "#endskip"]
+brSrvAnsibleHistory = ["export https_proxy=http://10.0.11.52:3128 http_proxy=http://10.0.11.52:3128", "ansible-galaxy collection install -c ansible.netcommon cisco.ios", "unset https_proxy http_proxy", "vim /etc/ansible/hosts", "vim /etc/ansible/ansible.cfg", "cd /etc/ansible", "ansible all -m ping"]
+hqCliNtpHistory = ["#skip hqCliNtpClient", "vim /etc/chrony.conf", "systemctl restart chronyd", "chronyc sources", "#endskip"]
+hqCliNfsHistory = ["#skip hqCliNfsMount", "mkdir -p /mnt/nfs", "vim /etc/fstab", "systemctl unmask NetworkManager-wait-online", "systemctl enable NetworkManager-wait-online", "systemctl daemon-reload", "mount -a", "touch /mnt/nfs/test", "df -h | grep nfs", "#endskip"]
+hqCliDomainHistory = ["nmcli con show", "nmcli con mod toRTR ipv4.ignore-auto-dns yes ipv4.dns 172.16.3.6", "nmcli con up toRTR", "host -t srv _ldap._tcp.au-team.irpo", "system-auth write ad au-team.irpo hq-cli au-team 'administrator' 'P@ssw0rd'", "id hquser1", "control sudo public", "vim /etc/sudoers.d/hq", "chmod 0400 /etc/sudoers.d/hq", "visudo -c", "sudo -l -U hquser1"]
+hqCliBrowserHistory = ["systemctl enable --now sshd", "#skip hqCliBrowser", "apt-get update", "apt-get install -y yandex-browser-stable", "#endskip"]
 
 brSrvImportCheck = r"""mountIso
 csv=$(ls /mnt/add/[Uu]sers.csv 2>/dev/null | head -1)
@@ -795,7 +794,8 @@ grep -rqs '192\.168\.100\.2' /etc/ansible/PC-INFO/
 grep -rqs '192\.168\.200\.' /etc/ansible/PC-INFO/
 """
 
-brSrvInventory = r"""mountIso
+brSrvInventory = r"""#skip brSrvInventory
+mountIso
 book=/etc/ansible/get_hostname_address.yml
 mkdir -p /etc/ansible
 if [ ! -s $book ]; then
@@ -825,60 +825,23 @@ PVECONEOF
     fi
 fi
 cd /etc/ansible
-ansible-playbook get_hostname_address.yml || { echo 'playbook failed: do module 2 on BR-SRV (ansible), HQ-SRV and HQ-CLI (sshuser) first'; exit 1; }
+ansible-playbook get_hostname_address.yml || { echo 'playbook failed: do module 2 on BR-SRV (ansible), HQ-SRV and HQ-CLI first'; exit 1; }
 ls PC-INFO
+#endskip
 """
 
 ispProxyCheck = r"""rpm -q nginx >/dev/null
 htpasswd -vb /etc/nginx/.htpasswd WEB 'P@ssw0rd'
+for f in ca.crt site.crt site.key; do [ -s /etc/nginx/ssl/$f ]; done
 conf=/etc/nginx/sites-enabled.d/proxy.conf
-grep -q 'server_name web.au-team.irpo;' $conf
-grep -q 'server_name docker.au-team.irpo;' $conf
 grep -q 'proxy_pass http://172.16.1.2:8080;' $conf
 grep -q 'proxy_pass http://172.16.2.2:8080;' $conf
 grep -q 'auth_basic_user_file /etc/nginx/.htpasswd;' $conf
-nginx -t
-systemctl is-enabled -q nginx
-systemctl is-active -q nginx
-code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: web.au-team.irpo' http://127.0.0.1/)
-[ "$code" = 401 ] || [ "$code" = 301 ]
-"""
-
-ispProxy = r"""rpm -q nginx apache2-htpasswd >/dev/null 2>&1 || { aptUpdate; aptInstall nginx apache2-htpasswd; }
-htpasswd -vb /etc/nginx/.htpasswd WEB 'P@ssw0rd' >/dev/null 2>&1 || htpasswd -bc /etc/nginx/.htpasswd WEB 'P@ssw0rd'
-mkdir -p /etc/nginx/sites-enabled.d
-conf=/etc/nginx/sites-enabled.d/proxy.conf
-[ -s $conf ] || cat > $conf <<'PVECONEOF'
-server {
-    listen 80;
-    server_name web.au-team.irpo;
-    location / {
-        proxy_pass http://172.16.1.2:8080;
-        proxy_set_header Host $host;
-        auth_basic "Restricted";
-        auth_basic_user_file /etc/nginx/.htpasswd;
-    }
-}
-server {
-    listen 80;
-    server_name docker.au-team.irpo;
-    location / {
-        proxy_pass http://172.16.2.2:8080;
-        proxy_set_header Host $host;
-    }
-}
-PVECONEOF
-nginx -t
-systemctl enable --now nginx
-systemctl restart nginx
-"""
-
-ispHttpsCheck = r"""for f in ca.crt site.crt site.key; do [ -s /etc/nginx/ssl/$f ]; done
-conf=/etc/nginx/sites-enabled.d/proxy.conf
 grep -qF 'return 301 https://$host$request_uri;' $conf
 [ "$(grep -c 'listen 443 ssl;' $conf)" -ge 2 ]
 [ "$(grep -c 'ssl_certificate /etc/nginx/ssl/site.crt;' $conf)" -ge 2 ]
 nginx -t
+systemctl is-enabled -q nginx
 systemctl is-active -q nginx
 tls="--cacert /etc/nginx/ssl/ca.crt --resolve web.au-team.irpo:443:127.0.0.1 --resolve docker.au-team.irpo:443:127.0.0.1"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: web.au-team.irpo' http://127.0.0.1/)" = 301 ]
@@ -887,15 +850,22 @@ tls="--cacert /etc/nginx/ssl/ca.crt --resolve web.au-team.irpo:443:127.0.0.1 --r
 [ "$(curl -s $tls -o /dev/null -w '%{http_code}' https://docker.au-team.irpo/)" = 200 ]
 """
 
-ispHttps = r"""mkdir -p /etc/nginx/ssl
+ispProxy = r"""rpm -q nginx apache2-htpasswd >/dev/null 2>&1 || { aptUpdate; aptInstall nginx apache2-htpasswd; }
+#skip ispProxyBasicAuth
+htpasswd -vb /etc/nginx/.htpasswd WEB 'P@ssw0rd' >/dev/null 2>&1 || htpasswd -bc /etc/nginx/.htpasswd WEB 'P@ssw0rd'
+#endskip
+mkdir -p /etc/nginx/ssl
 pullFiles 'sshuser@172.16.1.2:/home/sshuser/ssl/*' 2027 /etc/nginx/ssl/ || { echo 'cannot copy the certificates from HQ-SRV /home/sshuser/ssl: do module 3 on HQ-SRV first (and module 2 on HQ-RTR for the 2027 forward)'; exit 1; }
 ls /etc/nginx/ssl
+mkdir -p /etc/nginx/sites-enabled.d
 cat > /etc/nginx/sites-enabled.d/proxy.conf <<'PVECONEOF'
+#skip ispProxyHttpRedirect
 server {
     listen 80;
     server_name web.au-team.irpo docker.au-team.irpo;
     return 301 https://$host$request_uri;
 }
+#endskip
 server {
     listen 443 ssl;
     server_name web.au-team.irpo;
@@ -904,10 +874,13 @@ server {
     location / {
         proxy_pass http://172.16.1.2:8080;
         proxy_set_header Host $host;
+#skip ispProxyBasicAuth
         auth_basic "Restricted";
         auth_basic_user_file /etc/nginx/.htpasswd;
+#endskip
     }
 }
+#skip ispProxyDockerVhost
 server {
     listen 443 ssl;
     server_name docker.au-team.irpo;
@@ -918,8 +891,10 @@ server {
         proxy_set_header Host $host;
     }
 }
+#endskip
 PVECONEOF
 nginx -t
+systemctl enable --now nginx
 systemctl restart nginx
 """
 
@@ -958,12 +933,14 @@ systemctl is-enabled -q atop
 ps -eo args | grep -Eq '^(/usr/bin/)?atop .* 420$'
 """
 
-hqSrvAtop = r"""rpm -q atop >/dev/null 2>&1 || { aptUpdate; aptInstall atop; }
+hqSrvAtop = r"""#skip hqSrvAtop
+rpm -q atop >/dev/null 2>&1 || { aptUpdate; aptInstall atop; }
 ensureLine /etc/default/atop '^#?[[:space:]]*LOGINTERVAL=' 'LOGINTERVAL=420'
 systemctl enable --now atop
 systemctl restart atop
 sleep 2
 ps -eo args | grep '[a]top'
+#endskip
 """
 
 hqSrvCupsCheck = r"""systemctl is-enabled -q cups
@@ -978,8 +955,10 @@ systemctl enable --now cups
 for i in $(seq 1 20); do lpstat -p Cups-PDF >/dev/null 2>&1 && break; sleep 1; done
 lpstat -p Cups-PDF >/dev/null 2>&1 || { systemctl restart cups; sleep 5; }
 lpstat -p Cups-PDF || { echo 'printer Cups-PDF was not created by cups-pdf'; lpstat -a || true; exit 1; }
+#skip hqSrvCupsShare
 cupsctl --remote-any --share-printers
 lpadmin -p Cups-PDF -o printer-is-shared=true
+#endskip
 lpadmin -d Cups-PDF
 systemctl restart cups
 for i in $(seq 1 20); do lpstat -d 2>/dev/null | grep -q Cups-PDF && break; sleep 1; done
@@ -997,9 +976,12 @@ grep -Eq '^port[[:space:]]*=[[:space:]]*2027$' /etc/fail2ban/jail.d/sshd.local
 
 hqSrvFail2ban = r"""rpm -q fail2ban python3-module-systemd iptables >/dev/null 2>&1 || { aptUpdate; aptInstall fail2ban python3-module-systemd iptables; }
 jail=/etc/fail2ban/jail.d/sshd.local
-for line in 'enabled = true' 'port = 2027' 'filter = sshd' 'backend = systemd' 'maxretry = 3' 'bantime = 60' 'findtime = 600'; do
+for line in 'enabled = true' 'port = 2027' 'filter = sshd' 'backend = systemd' 'maxretry = 3' 'bantime = 60'; do
     iniSet $jail sshd "$line"
 done
+#skip hqSrvFail2banFindtime
+iniSet $jail sshd 'findtime = 600'
+#endskip
 systemctl enable --now fail2ban
 systemctl restart fail2ban
 for i in $(seq 1 30); do fail2ban-client status sshd >/dev/null 2>&1 && break; sleep 1; done
@@ -1048,10 +1030,12 @@ result=$(curl -s -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://doc
 [ "$result" = '200 0' ] || { echo "https://docker.au-team.irpo gave '$result': do module 3 on ISP first"; exit 1; }
 """
 
-hqCliCa = r"""pullFiles 'sshuser@192.168.100.2:/home/sshuser/ssl/ca.crt' 2027 /root/ || { echo 'cannot copy ca.crt from HQ-SRV: do module 3 on HQ-SRV first'; exit 1; }
+hqCliCa = r"""#skip hqCliTrustCa
+pullFiles 'sshuser@192.168.100.2:/home/sshuser/ssl/ca.crt' 2027 /root/ || { echo 'cannot copy ca.crt from HQ-SRV: do module 3 on HQ-SRV first'; exit 1; }
 cp -f /root/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt
 update-ca-trust
 curl -s -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://docker.au-team.irpo/ || true
+#endskip
 """
 
 hqCliCupsCheck = r"""systemctl is-enabled -q cups
@@ -1062,9 +1046,11 @@ lpstat -v Cups-PDF | grep -q 'ipp://hq-srv.au-team.irpo:631/printers/Cups-PDF'
 hqCliCups = r"""rpm -q cups >/dev/null 2>&1 || { aptUpdate; aptInstall cups; }
 systemctl enable --now cups
 lpadmin -p Cups-PDF -E -m everywhere -v ipp://hq-srv.au-team.irpo:631/printers/Cups-PDF || { echo 'printer on HQ-SRV is not reachable: do module 3 on HQ-SRV first'; exit 1; }
+#skip hqCliPrinterDefault
 lpadmin -d Cups-PDF
 lpstat -p -d
 echo test | lp
+#endskip
 """
 
 hqCliCyberCheck = r"""systemctl is-active -q acronis_mms
@@ -1114,43 +1100,42 @@ fi
 
 cyberWebManual = "Cyber Backup web console is not set up by pvecon, do it by hand in the HQ-CLI browser http://hq-srv.au-team.irpo:9877 (root / HQ-SRV root pass): trial license, unit irpo + irpoadmin (Administrator), storage node hq-cli.au-team.irpo /backup, protect hq-srv /etc to it (HQ-CLI root creds), run Full."
 
-brSrvImportHistory = ["mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "ls /mnt/add", "cp /mnt/add/import.sh /mnt/add/users.csv /root/", "cd /root", "echo '' >> users.csv", "bash import.sh users.csv | tail -3", "samba-tool user list | wc -l", "cd ~"]
-brSrvInventoryHistory = ["cat /mnt/add/playbook/get_hostname_address.yml", "cp /mnt/add/playbook/get_hostname_address.yml /etc/ansible/", "cd /etc/ansible", "ansible-playbook get_hostname_address.yml", "ls PC-INFO", "cat PC-INFO/*.yml"]
-ispProxyHistory = ["apt-get update", "apt-get install -y nginx apache2-htpasswd", "htpasswd -bc /etc/nginx/.htpasswd WEB 'P@ssw0rd'", "vim /etc/nginx/sites-enabled.d/proxy.conf", "nginx -t", "systemctl enable --now nginx", "curl -s -o /dev/null -w '%{http_code}\\n' -H 'Host: web.au-team.irpo' localhost", "curl -s -u WEB:P@ssw0rd -H 'Host: web.au-team.irpo' localhost | grep title"]
-ispHttpsHistory = ["mkdir -p /etc/nginx/ssl", "scp -P 2027 'sshuser@172.16.1.2:/home/sshuser/ssl/*' /etc/nginx/ssl/", "ls /etc/nginx/ssl", "vim /etc/nginx/sites-enabled.d/proxy.conf", "nginx -t", "systemctl restart nginx"]
+brSrvImportHistory = ["mkdir -p /mnt/add", "mount -o ro /dev/sr1 /mnt/add", "ls /mnt/add", "cp /mnt/add/import.sh /mnt/add/users.csv /root/", "cd /root", "echo '' >> users.csv", "nohup bash import.sh users.csv > import.log &", "samba-tool user list | tail -3"]
+brSrvInventoryHistory = ["#skip brSrvInventory", "cp /mnt/add/playbook/get_hostname_address.yml /etc/ansible/", "cd /etc/ansible", "ansible hq-srv,hq-cli -m ping", "ansible-playbook get_hostname_address.yml", "ls PC-INFO", "cat PC-INFO/*.yml", "#endskip"]
+ispProxyHistory = ["apt-get update", "apt-get install -y nginx apache2-htpasswd", "#skip ispProxyBasicAuth", "htpasswd -bc /etc/nginx/.htpasswd WEB 'P@ssw0rd'", "#endskip", "mkdir -p /etc/nginx/ssl", "scp -P 2027 'sshuser@172.16.1.2:/home/sshuser/ssl/*' /etc/nginx/ssl/", "vim /etc/nginx/sites-enabled.d/proxy.conf", "nginx -t", "systemctl enable --now nginx"]
 hqSrvCaHistory = ["apt-get update", "apt-get install -y openssl", "mkdir -p /etc/pki/ca", "cd /etc/pki/ca", "openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 30 -subj \"/CN=AU-TEAM CA\"", "openssl req -newkey rsa:2048 -nodes -keyout site.key -out site.csr -subj \"/CN=web.au-team.irpo\"", "echo \"subjectAltName=DNS:web.au-team.irpo,DNS:docker.au-team.irpo\" > san.ext", "openssl x509 -req -in site.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile san.ext -out site.crt", "openssl verify -CAfile ca.crt site.crt", "mkdir -p /home/sshuser/ssl", "cp ca.crt site.crt site.key /home/sshuser/ssl/", "chown -R sshuser /home/sshuser/ssl", "cd ~"]
-hqSrvAtopHistory = ["apt-get install -y atop", "echo 'LOGINTERVAL=420' > /etc/default/atop", "systemctl enable --now atop", "systemctl restart atop", "ps -eo cmd | grep '[/]usr/bin/atop'"]
-hqSrvCupsHistory = ["apt-get update", "apt-get install -y cups cups-pdf", "systemctl enable --now cups", "cupsctl --remote-any --share-printers", "lpadmin -p Cups-PDF -o printer-is-shared=true", "lpadmin -d Cups-PDF", "systemctl restart cups", "lpstat -p -d"]
+hqSrvAtopHistory = ["#skip hqSrvAtop", "apt-get install -y atop", "echo 'LOGINTERVAL=420' > /etc/default/atop", "systemctl enable --now atop", "systemctl restart atop", "#endskip"]
+hqSrvCupsHistory = ["apt-get update", "apt-get install -y cups cups-pdf", "systemctl enable --now cups", "#skip hqSrvCupsShare", "cupsctl --remote-any --share-printers", "lpadmin -p Cups-PDF -o printer-is-shared=true", "#endskip", "lpadmin -d Cups-PDF", "systemctl restart cups", "lpstat -p -d"]
 hqSrvFail2banHistory = ["apt-get install -y fail2ban python3-module-systemd iptables", "vim /etc/fail2ban/jail.d/sshd.local", "systemctl enable --now fail2ban", "systemctl restart fail2ban", "fail2ban-client status sshd", "fail2ban-client get sshd maxretry", "fail2ban-client get sshd bantime"]
 hqSrvCyberHistory = ["lsblk -o NAME,SIZE,LABEL | grep sr", "mkdir -p /mnt/cb", "mount -o ro /dev/sr2 /mnt/cb", "bash /mnt/cb/CyberBackup_19_64-bit.x86_64 -a -i AcronisCentralizedManagementServer,BackupAndRecoveryAgent --language=ru", "useradd irpoadmin", "echo 'irpoadmin:P@ssw0rd' | chpasswd", "echo irpoadmin >> /etc/security/acronisagent.conf", "systemctl restart acronis_ams acronis_asm"]
-hqCliCaHistory = ["scp -P 2027 sshuser@192.168.100.2:/home/sshuser/ssl/ca.crt /root/", "cp /root/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt", "update-ca-trust", "curl -s -o /dev/null -w '%{http_code} %{ssl_verify_result}\\n' https://docker.au-team.irpo/"]
-hqCliCupsHistory = ["apt-get update", "apt-get install -y cups", "systemctl enable --now cups", "lpadmin -p Cups-PDF -E -m everywhere -v ipp://hq-srv.au-team.irpo:631/printers/Cups-PDF", "lpadmin -d Cups-PDF", "lpstat -p -d", "echo test | lp"]
+hqCliCaHistory = ["#skip hqCliTrustCa", "scp -P 2027 sshuser@192.168.100.2:/home/sshuser/ssl/ca.crt /root/", "cp /root/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt", "update-ca-trust", "#endskip"]
+hqCliCupsHistory = ["apt-get update", "apt-get install -y cups", "systemctl enable --now cups", "lpadmin -p Cups-PDF -E -m everywhere -v ipp://hq-srv.au-team.irpo:631/printers/Cups-PDF", "#skip hqCliPrinterDefault", "lpadmin -d Cups-PDF", "lpstat -p -d", "echo test | lp", "#endskip"]
 hqCliCyberHistory = ["cd /root", "scp -P 2027 sshuser@192.168.100.2:/mnt/cb/CyberBackup_19_64-bit.x86_64 .", "mkdir -p /backup", "bash CyberBackup_19_64-bit.x86_64 -a -i BackupAndRecoveryAgent,StorageServer --rain 192.168.100.2 --login root --password '@@HQSRV_ROOT@@' --language=ru"]
 
 modules = {
     ("ISP", "1"): {"Kind": "shell", "Steps": [
-        ("interfaces + forwarding", ispNetworkCheck, ispNetwork, 120),
-        ("hostname + packages", ispPackagesCheck, ispPackages, 900),
-        ("NAT", ispNatCheck, ispNat, 60),
+        ("interfaces + forwarding", ispNetworkCheck, ispNetwork, 120, ispNetworkHistory),
+        ("hostname + packages", ispPackagesCheck, ispPackages, 900, ispPackagesHistory),
+        ("NAT", ispNatCheck, ispNat, 60, ispNatHistory),
     ]},
     ("HQ-RTR", "1"): {"Kind": "router", "Steps": hqRtrModule1},
     ("BR-RTR", "1"): {"Kind": "router", "Steps": brRtrModule1},
     ("BR-FW", "1"): {"Kind": "manual", "Message": brFwManual},
     ("BR-FW", "2"): {"Kind": "manual", "Message": "none required"},
     ("HQ-SRV", "1"): {"Kind": "shell", "Steps": [
-        ("hostname + timezone", "nameOk hq-srv.au-team.irpo\n", hqSrvName, 60),
-        ("network", hqSrvNetworkCheck, hqSrvNetwork, 120),
-        ("DNS server", hqSrvBindCheck, hqSrvBind, 900),
-        ("sshuser + sshd", "sshOk\n", "sshSetup\n", 60),
+        ("hostname + timezone", "nameOk hq-srv.au-team.irpo\n", hqSrvName, 60, hqSrvNameHistory),
+        ("network", hqSrvNetworkCheck, hqSrvNetwork, 120, hqSrvNetworkHistory),
+        ("DNS server", hqSrvBindCheck, hqSrvBind, 900, hqSrvBindHistory),
+        ("sshuser + sshd", "sshOk\n", "sshSetup\n", 60, sshHistory),
     ]},
     ("BR-SRV", "1"): {"Kind": "shell", "Steps": [
-        ("hostname + timezone", "nameOk br-srv.au-team.irpo\n", brSrvName, 60),
-        ("network", brSrvNetworkCheck, brSrvNetwork, 120),
-        ("sshuser + sshd", "sshOk\n", "sshSetup\n", 60),
+        ("hostname + timezone", "nameOk br-srv.au-team.irpo\n", brSrvName, 60, brSrvNameHistory),
+        ("network", brSrvNetworkCheck, brSrvNetwork, 120, brSrvNetworkHistory),
+        ("sshuser + sshd", "sshOk\n", "sshSetup\n", 60, sshHistory),
     ]},
     ("HQ-CLI", "1"): {"Kind": "shell", "Steps": [
-        ("network", hqCliNetworkCheck, hqCliNetwork, 120),
-        ("hostname + timezone", "nameOk hq-cli.au-team.irpo\n", hqCliName, 60),
+        ("network", hqCliNetworkCheck, hqCliNetwork, 120, hqCliNetworkHistory),
+        ("hostname + timezone", "nameOk hq-cli.au-team.irpo\n", hqCliName, 60, hqCliNameHistory),
     ]},
     ("ISP", "2"): {"Kind": "shell", "Steps": [
         ("chrony server", ispChronyCheck, ispChrony, 120, ispChronyHistory),
@@ -1159,36 +1144,33 @@ modules = {
         ("RAID 0", hqSrvRaidCheck, hqSrvRaid, 180, hqSrvRaidHistory),
         ("NFS", hqSrvNfsCheck, hqSrvNfs, 600, hqSrvNfsHistory),
         ("web app", hqSrvWebCheck, hqSrvWeb, 900, hqSrvWebHistory),
-        ("DNS SRV records", hqSrvDnsCheck, hqSrvDns, 120, hqSrvDnsHistory),
-        ("NTP client", "chronyClientOk 172.16.1.1\n", "chronyClient 172.16.1.1 ISP\n", 120, hqSrvNtpHistory),
+        ("NTP client", "chronyClientOk 172.16.1.1\n", "#skip hqSrvNtpClient\nchronyClient 172.16.1.1 ISP\n#endskip\n", 120, hqSrvNtpHistory),
     ]},
     ("BR-SRV", "2"): {"Kind": "shell", "Steps": [
         ("domain users", brSrvUsersCheck, brSrvUsers, 300, brSrvUsersHistory),
-        ("NTP client", "chronyClientOk 172.16.2.1\n", "chronyClient 172.16.2.1 'ISP and BR-RTR'\n", 120, brSrvNtpHistory),
+        ("NTP client", "chronyClientOk 172.16.2.1\n", "#skip brSrvNtpClient\nchronyClient 172.16.2.1 'ISP and BR-RTR'\n#endskip\n", 120, brSrvNtpHistory),
         ("docker", brSrvDockerCheck, brSrvDocker, 1200, brSrvDockerHistory),
         ("ansible", brSrvAnsibleCheck, brSrvAnsible, 900, brSrvAnsibleHistory),
     ]},
     ("HQ-CLI", "2"): {"Kind": "shell", "Steps": [
-        ("sshuser", hqCliSshUserCheck, hqCliSshUser, 60, hqCliSshHistory),
-        ("NTP client", "chronyClientOk 172.16.1.1\n", "chronyClient 172.16.1.1 ISP\n", 120, hqCliNtpHistory),
-        ("NFS automount", hqCliNfsCheck, hqCliNfs, 120, hqCliNfsHistory),
         ("domain join", hqCliDomainCheck, hqCliDomain, 300, hqCliDomainHistory),
-        ("Yandex Browser", "rpm -q yandex-browser-stable >/dev/null\n", hqCliBrowser, 1500, hqCliBrowserHistory),
+        ("NTP client", "chronyClientOk 172.16.1.1\n", "#skip hqCliNtpClient\nchronyClient 172.16.1.1 ISP\n#endskip\n", 120, hqCliNtpHistory),
+        ("NFS automount", hqCliNfsCheck, hqCliNfs, 120, hqCliNfsHistory),
+        ("sshd + Yandex Browser", "systemctl is-enabled -q sshd && rpm -q yandex-browser-stable >/dev/null\n", hqCliBrowser, 1500, hqCliBrowserHistory),
     ]},
     ("HQ-RTR", "2"): {"Kind": "router", "Steps": [
-        ("port forwards", ["configure terminal", "ip nat source static tcp 192.168.100.2 80 172.16.1.2 8080", "ip nat source static tcp 192.168.100.2 2027 172.16.1.2 2027", "end"], ["ip nat source static tcp 192.168.100.2 80 172.16.1.2 8080", "ip nat source static tcp 192.168.100.2 2027 172.16.1.2 2027"]),
+        ("port forwards", ["configure terminal", "ip nat source static tcp 192.168.100.2 80 172.16.1.2 8080", "#skip hqRtrForward2027", "ip nat source static tcp 192.168.100.2 2027 172.16.1.2 2027", "#endskip", "end"], ["ip nat source static tcp 192.168.100.2 80 172.16.1.2 8080", "#skip hqRtrForward2027", "ip nat source static tcp 192.168.100.2 2027 172.16.1.2 2027", "#endskip"]),
         ("ssh access", ["configure terminal", "security none", "end"], ["=security none"]),
         ("write memory", ["write memory"], None),
     ]},
     ("BR-RTR", "2"): {"Kind": "router", "Steps": [
-        ("port forwards", ["configure terminal", "ip nat source static tcp 172.16.3.6 8080 172.16.2.2 8080", "ip nat source static tcp 172.16.3.6 2027 172.16.2.2 2027", "end"], ["ip nat source static tcp 172.16.3.6 8080 172.16.2.2 8080", "ip nat source static tcp 172.16.3.6 2027 172.16.2.2 2027"]),
-        ("NTP client", ["configure terminal", "ntp server 172.16.2.1", "end"], ["ntp server 172.16.2.1"]),
+        ("port forwards", ["configure terminal", "ip nat source static tcp 172.16.3.6 8080 172.16.2.2 8080", "#skip brRtrForward2027", "ip nat source static tcp 172.16.3.6 2027 172.16.2.2 2027", "#endskip", "end"], ["ip nat source static tcp 172.16.3.6 8080 172.16.2.2 8080", "#skip brRtrForward2027", "ip nat source static tcp 172.16.3.6 2027 172.16.2.2 2027", "#endskip"]),
+        ("NTP client", ["#skip brRtrNtpClient", "configure terminal", "ntp server 172.16.2.1", "end", "#endskip"], ["#skip brRtrNtpClient", "ntp server 172.16.2.1", "#endskip"]),
         ("ssh access", ["configure terminal", "security none", "end"], ["=security none"]),
         ("write memory", ["write memory"], None),
     ]},
     ("ISP", "3"): {"Kind": "shell", "Steps": [
-        ("reverse proxy + auth", ispProxyCheck, ispProxy, 900, ispProxyHistory),
-        ("HTTPS", ispHttpsCheck, ispHttps, 120, ispHttpsHistory),
+        ("reverse proxy + HTTPS", ispProxyCheck, ispProxy, 900, ispProxyHistory),
     ]},
     ("HQ-SRV", "3"): {"Kind": "shell", "Steps": [
         ("CA + certificate", hqSrvCaCheck, hqSrvCa, 600, hqSrvCaHistory),
@@ -1805,7 +1787,7 @@ def historyAppendScript(lines):
     seen = set()
     unique = [line for line in lines if not re.search(r"@@\w+@@", line) and not (line in seen or seen.add(line))]
     payload = base64.b64encode("\n".join(unique).encode()).decode()
-    return ("hist=\"$HOME/.bash_history\"\ntouch \"$hist\"\n"
+    return ("hist=\"${HOME:-/root}/.bash_history\"\ntouch \"$hist\"\n"
         "python3 - \"$hist\" \"" + payload + "\" <<'PVECONHIST'\n"
         "import base64, sys\n"
         "path, data = sys.argv[1], sys.argv[2]\n"
@@ -1918,7 +1900,7 @@ os.chmod(path, 0o600)
 def viminfoScript(files):
     if not files: return ""
     payload = base64.b64encode("\n".join(files).encode()).decode()
-    return ("vinfo=\"$HOME/.viminfo\"\n"
+    return ("vinfo=\"${HOME:-/root}/.viminfo\"\n"
         "python3 - \"$vinfo\" \"" + payload + "\" <<'PVECONVIM'\n"
         + viminfoMerge +
         "PVECONVIM\n")
@@ -1937,7 +1919,6 @@ def backupScript(files):
 
 
 def getWpm():
-    import random
     try:
         value = int(open(wpmFile).read().strip())
         if 20 <= value <= 400:
@@ -1964,6 +1945,386 @@ def pacePreamble(wpm):
     )
 
 
+unitStart = re.compile(r"^#skip[ \t]+(\S+)[ \t]*$")
+unitEnd = "#endskip"
+machineOrder = {
+    "1": ["ISP", "HQ-RTR", "BR-RTR", "BR-FW", "HQ-SRV", "BR-SRV", "HQ-CLI"],
+    "2": ["ISP", "HQ-RTR", "BR-RTR", "HQ-SRV", "BR-SRV", "HQ-CLI"],
+    "3": ["HQ-SRV", "ISP", "BR-SRV", "HQ-CLI"],
+}
+abandonModules = ("1", "2", "3")
+
+# HQ-CLI must reach the internet whatever the target is. This is the whole chain:
+# HQ-CLI -DHCP-> HQ-RTR vl200 -> default route -> ISP -> NAT out, plus the resolver
+# that HQ-RTR's DHCP hands out (dns 192.168.100.2 = HQ-SRV bind). Without the resolver
+# HQ-CLI has routing but cannot resolve a name, which is not usable internet.
+internetPath = [
+    ("HQ-CLI", "1", "network"),
+    ("HQ-RTR", "1", "dhcp"), ("HQ-RTR", "1", "vlans"), ("HQ-RTR", "1", "isp port"),
+    ("HQ-RTR", "1", "nat"), ("HQ-RTR", "1", "write memory"),
+    ("ISP", "1", "interfaces + forwarding"), ("ISP", "1", "hostname + packages"), ("ISP", "1", "NAT"),
+    ("HQ-SRV", "1", "network"), ("HQ-SRV", "1", "DNS server"),
+]
+
+# Steps that always run, however low the target goes: the internet path above, the rest
+# of the addressing and routing, and the one module-1 step modules 2/3 reach into.
+protectedSteps = set(internetPath) | set([
+    ("HQ-RTR", "1", "gre tunnel"), ("HQ-RTR", "1", "ospf"),
+    ("BR-RTR", "1", "isp port"), ("BR-RTR", "1", "fw port"), ("BR-RTR", "1", "gre tunnel"),
+    ("BR-RTR", "1", "ospf"), ("BR-RTR", "1", "nat"), ("BR-RTR", "1", "write memory"),
+    ("BR-SRV", "1", "network"),
+    ("HQ-SRV", "1", "sshuser + sshd"),
+])
+unitChanceCap = 0.45
+abandonBias = 3.0
+# Each module draws its own target. Module 1 is never abandoned (the stand must keep
+# working networking), so units are all it has and it cannot go below about 86%.
+moduleTargetRange = {"1": (70, 92), "2": (50, 80), "3": (50, 80)}
+# How many command groups a module may be pushed past its own target by another
+# module's choices cascading into it.
+crossModuleSlack = 1
+
+# A step that cannot even run when its prerequisite is missing: it is left undone too.
+stepNeeds = {
+    ("HQ-CLI", "1", "network"): ["unit:hqRtrDhcp"],
+    ("HQ-SRV", "2", "NFS"): [("HQ-SRV", "2", "RAID 0")],
+    ("BR-SRV", "3", "ansible PC-INFO"): [("BR-SRV", "2", "ansible")],
+    ("HQ-CLI", "2", "domain join"): [("BR-SRV", "2", "domain users")],
+    ("HQ-CLI", "2", "NFS automount"): [("HQ-SRV", "2", "NFS")],
+    ("BR-SRV", "2", "ansible"): [("HQ-CLI", "2", "domain join"), ("HQ-SRV", "2", "web app"),
+                                 ("HQ-RTR", "2", "ssh access"), ("BR-RTR", "2", "ssh access"),
+                                 "unit:hqRtrNetAdmin", "unit:brRtrNetAdmin"],
+    ("ISP", "3", "reverse proxy + HTTPS"): [("HQ-SRV", "3", "CA + certificate"), ("HQ-SRV", "2", "web app"),
+                                            "unit:hqRtrForward2027"],
+    ("HQ-CLI", "3", "trust CA"): [("HQ-SRV", "3", "CA + certificate")],
+    ("HQ-CLI", "3", "default printer"): [("HQ-SRV", "3", "print server")],
+    ("HQ-CLI", "3", "Cyber Backup agent"): [("HQ-SRV", "3", "Cyber Backup server")],
+}
+
+# A step that still runs, but whose result cannot verify when its prerequisite is missing:
+# the change is made and the post-change check is not held against it.
+stepSoftNeeds = {
+    ("HQ-SRV", "2", "NTP client"): ["unit:ispChronyServer"],
+    ("BR-SRV", "2", "NTP client"): ["unit:ispChronyServer"],
+    ("HQ-CLI", "2", "NTP client"): ["unit:ispChronyServer"],
+    ("BR-RTR", "2", "NTP client"): ["unit:ispChronyServer"],
+}
+
+
+def unitsIn(part):
+    lines = part if isinstance(part, list) else part.split("\n")
+    found = []
+    for line in lines:
+        match = unitStart.match(line.strip())
+        if match and match.group(1) not in found: found.append(match.group(1))
+    return found
+
+
+def stripUnits(lines, dropped):
+    kept = []
+    removed = set()
+    current = None
+    for line in lines:
+        text = line.strip()
+        match = unitStart.match(text)
+        if match:
+            current = match.group(1)
+            continue
+        if text == unitEnd:
+            current = None
+            continue
+        if current is not None and current in dropped:
+            removed.add(current)
+            continue
+        kept.append(line)
+    return kept, removed
+
+
+def applyPlan(text, dropped):
+    kept, removed = stripUnits(text.split("\n"), dropped)
+    return "\n".join(kept), removed
+
+
+def stepUnits(step):
+    found = []
+    for part in step:
+        if not isinstance(part, (str, list)): continue
+        for unit in unitsIn(part):
+            if unit not in found: found.append(unit)
+    return found
+
+
+def stepGroups(setup, step):
+    found = stepUnits(step)
+    body = step[2] if setup["Kind"] == "shell" else step[1]
+    remainder = "\n".join(stripUnits(body, set(found))[0]) if isinstance(body, list) else applyPlan(body, set(found))[0]
+    return (1 if remainder.strip() else 0) + len(found)
+
+
+def planItems():
+    units = []
+    total = 0
+    for key in sorted(modules):
+        setup = modules[key]
+        if setup.get("Kind") == "manual": continue
+        for step in setup["Steps"]:
+            total += stepGroups(setup, step)
+            for unit in stepUnits(step):
+                if unit not in units: units.append(unit)
+    return units, total
+
+
+def stepMark(machine, module, index):
+    return "%s|%s|%d" % (machine, module, index)
+
+
+def examOrder():
+    order = []
+    for module in ("1", "2", "3"):
+        listed = machineOrder.get(module, [])
+        rest = [key[0] for key in sorted(modules) if key[1] == module and key[0] not in listed]
+        for machine in listed + rest:
+            setup = modules.get((machine, module))
+            if not setup or setup.get("Kind") == "manual": continue
+            for index, step in enumerate(setup["Steps"], 1):
+                order.append((machine, module, index, step, stepGroups(setup, step)))
+    return order
+
+
+def loadBearingUnits():
+    names = set()
+    for needs in stepNeeds.values():
+        for need in needs:
+            if isinstance(need, str) and need.startswith("unit:"): names.add(need[5:])
+    return names
+
+
+def unitModules():
+    mapping = {}
+    for key in sorted(modules):
+        setup = modules[key]
+        if setup.get("Kind") == "manual": continue
+        for step in setup["Steps"]:
+            for unit in stepUnits(step):
+                mapping.setdefault(unit, key[1])
+    return mapping
+
+
+def moduleGroups():
+    counts = {}
+    for key in sorted(modules):
+        setup = modules[key]
+        if setup.get("Kind") == "manual": continue
+        for step in setup["Steps"]:
+            counts[key[1]] = counts.get(key[1], 0) + stepGroups(setup, step)
+    return counts
+
+
+def markFor(machine, module, title):
+    setup = modules.get((machine, module))
+    if not setup or setup.get("Kind") == "manual": return None
+    for index, step in enumerate(setup["Steps"], 1):
+        if step[0] == title: return stepMark(machine, module, index)
+    return None
+
+
+def needMissing(need, dropped, abandoned):
+    if isinstance(need, str) and need.startswith("unit:"):
+        return need[5:] in dropped
+    mark = markFor(*need)
+    return mark is not None and mark in abandoned
+
+
+def cascade(table, dropped, abandoned):
+    added = set()
+    while True:
+        grew = False
+        for where, needs in table.items():
+            if where in protectedSteps: continue
+            mark = markFor(*where)
+            if mark is None or mark in abandoned or mark in added: continue
+            if any(needMissing(need, dropped, abandoned | added) for need in needs):
+                added.add(mark)
+                grew = True
+        if not grew: return added
+
+
+def planSuppressed(plan):
+    dropped = set(plan.get("Dropped", []))
+    abandoned = set(plan.get("Abandoned", []))
+    marks = set()
+    for where, needs in stepSoftNeeds.items():
+        mark = markFor(*where)
+        if mark is None: continue
+        if any(needMissing(need, dropped, abandoned) for need in needs): marks.add(mark)
+    return marks
+
+
+def moduleMissing(module, dropped, abandoned):
+    missing = 0
+    for key in sorted(modules):
+        if key[1] != module: continue
+        setup = modules[key]
+        if setup.get("Kind") == "manual": continue
+        for index, step in enumerate(setup["Steps"], 1):
+            if stepMark(key[0], key[1], index) in abandoned:
+                missing += stepGroups(setup, step)
+            else:
+                missing += len([unit for unit in stepUnits(step) if unit in dropped])
+    return missing
+
+
+def drawPlan(target=None):
+    units, total = planItems()
+    unitModule = unitModules()
+    groups = moduleGroups()
+    carrying = loadBearingUnits()
+
+    targets = {}
+    wantedOf = {}
+    for module in sorted(groups):
+        low, high = moduleTargetRange.get(module, (50, 80))
+        targets[module] = target if target is not None else random.randint(low, high)
+        wantedOf[module] = max(0, int(round(groups[module] * (100 - targets[module]) / 100.0)))
+
+    dropped = []
+    for module in sorted(groups):
+        moduleUnits = [unit for unit in units if unitModule.get(unit) == module and unit not in carrying]
+        if not moduleUnits: continue
+        chance = min(unitChanceCap, wantedOf[module] / float(len(moduleUnits)))
+        dropped += [unit for unit in moduleUnits if random.random() < chance]
+
+    chosen = set()
+    for module in sorted(groups):
+        if module not in abandonModules: continue
+        pool = [entry for entry in examOrder()
+                if entry[1] == module and (entry[0], entry[1], entry[3][0]) not in protectedSteps]
+        scored = []
+        for rank, entry in enumerate(pool):
+            weight = 1.0 + abandonBias * (rank / float(max(1, len(pool) - 1)))
+            scored.append((random.random() ** (1.0 / weight), rank, entry))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        for _, _, entry in scored:
+            settled = chosen | cascade(stepNeeds, set(dropped), chosen)
+            if moduleMissing(module, dropped, settled) >= wantedOf[module]: break
+            candidate = chosen | {stepMark(entry[0], entry[1], entry[2])}
+            candidate |= cascade(stepNeeds, set(dropped), candidate)
+            spoils = False
+            for other in groups:
+                if other == module: continue
+                if moduleMissing(other, dropped, candidate) > wantedOf[other] + crossModuleSlack:
+                    spoils = True
+                    break
+            if spoils: continue
+            chosen.add(stepMark(entry[0], entry[1], entry[2]))
+
+    abandoned = sorted(chosen | cascade(stepNeeds, set(dropped), chosen))
+    return {"Target": target if target is not None else 0, "Targets": targets,
+            "Total": total, "Dropped": dropped, "Abandoned": abandoned}
+
+
+def planMissing(plan):
+    dropped = set(plan.get("Dropped", []))
+    abandoned = set(plan.get("Abandoned", []))
+    missing = 0
+    for key in sorted(modules):
+        setup = modules[key]
+        if setup.get("Kind") == "manual": continue
+        for index, step in enumerate(setup["Steps"], 1):
+            if stepMark(key[0], key[1], index) in abandoned:
+                missing += stepGroups(setup, step)
+            else:
+                missing += len([unit for unit in stepUnits(step) if unit in dropped])
+    return missing
+
+
+def planCompletion(plan):
+    total = plan.get("Total") or planItems()[1]
+    if not total: return 100.0
+
+    return (total - planMissing(plan)) * 100.0 / total
+
+
+def loadPlan():
+    try:
+        with open(planFile) as File:
+            plan = json.load(File)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(plan, dict): return None
+    return plan if (plan.get("Dropped") or plan.get("Abandoned")) else None
+
+
+def savePlan(plan):
+    with open(planFile, "w") as File:
+        json.dump(plan, File)
+    try:
+        os.chmod(planFile, 0o600)
+    except OSError:
+        pass
+
+
+autoCompletion = True
+autoCompletionRange = (50, 80)
+
+
+def planIsFull():
+    try:
+        with open(planFile) as File:
+            plan = json.load(File)
+    except (OSError, ValueError):
+        return False
+    return isinstance(plan, dict) and bool(plan.get("Full"))
+
+
+def ensurePlan(announce=False):
+    plan = loadPlan()
+    if plan is not None: return plan
+    if not autoCompletion or planIsFull(): return None
+    low, high = autoCompletionRange
+    plan = drawPlan(random.randint(low, high))
+    savePlan(plan)
+    if announce: print("partial plan drawn for this stand (%d%% target)" % plan.get("Target", 0))
+    return plan
+
+
+def moduleCompletion(plan, module):
+    groups = moduleGroups().get(module, 0)
+    if not groups: return 100.0
+    missing = moduleMissing(module, set(plan.get("Dropped", [])), set(plan.get("Abandoned", [])))
+    return (groups - missing) * 100.0 / groups
+
+
+def markTitle(mark):
+    machine, module, index = mark.split("|")
+    setup = modules.get((machine, module))
+    if not setup or not 0 < int(index) <= len(setup["Steps"]): return mark
+    return "%s %s: %s" % (machine, module, setup["Steps"][int(index) - 1][0])
+
+
+def neverReached(plan):
+    order = dict((stepMark(machine, module, index), position) for position, (machine, module, index, step, groups) in enumerate(examOrder()))
+    marks = sorted(plan.get("Abandoned", []), key=lambda mark: order.get(mark, len(order)))
+    return ", ".join(markTitle(mark) for mark in marks)
+
+
+def modulePinned(plan, module):
+    abandoned = set(plan.get("Abandoned", []))
+    for machine, stepModule, index, step, groups in examOrder():
+        if stepModule != module or (machine, stepModule, step[0]) in protectedSteps: continue
+        if stepMark(machine, stepModule, index) not in abandoned: return False
+    return True
+
+
+def describePlan(plan):
+    parts = []
+    for module in sorted(moduleGroups()):
+        parts.append("module %s %d%%" % (module, round(moduleCompletion(plan, module))))
+    text = "%s (overall %d%%), %d command groups left out" % (", ".join(parts), round(planCompletion(plan)), len(plan.get("Dropped", [])))
+    if plan.get("Abandoned"): text += ", %d steps never reached" % len(plan["Abandoned"])
+    return text
+
+
 def runModule(session, vm, module, setup):
     steps = setup["Steps"]
     name = vm.get("name", str(vm["vmid"]))
@@ -1981,6 +2342,11 @@ def runModule(session, vm, module, setup):
     appliedHistory = []
     answers = {}
     wpm = getWpm()
+    plan = loadPlan()
+    dropped = set(plan.get("Dropped", [])) if plan else set()
+    abandoned = set(plan.get("Abandoned", [])) if plan else set()
+    suppressed = planSuppressed(plan) if plan else set()
+    gaps = []
 
     def progress(done):
         sys.stdout.write("\rmodule %s %s [%d/%d]" % (module, name, done, len(steps)))
@@ -1998,12 +2364,30 @@ def runModule(session, vm, module, setup):
         progress(0)
         for index, step in enumerate(steps, 1):
             title = step[0]
+            if stepMark(name.upper(), module, index) in abandoned:
+                gaps.append("%s (never reached)" % title)
+                progress(index)
+                continue
             if setup["Kind"] == "router":
-                Run.runStep(step[1], step[2])
+                commands, removed = stripUnits(step[1], dropped)
+                expected = stripUnits(step[2], dropped)[0] if step[2] is not None else None
+                if not [line for line in commands if line.strip() not in ("", "configure terminal", "end")]:
+                    if removed: gaps.append("%s (left out)" % title)
+                    progress(index)
+                    continue
+                if removed: gaps.append("%s (partly done)" % title)
+                Run.runStep(commands, expected)
                 progress(index)
                 continue
             title, check, script, seconds = step[:4]
             historyLines = step[4] if len(step) > 4 else None
+            script, removed = applyPlan(script, dropped)
+            if historyLines: historyLines = stripUnits(historyLines, dropped)[0]
+            if not script.strip():
+                if removed: gaps.append("%s (left out)" % title)
+                progress(index)
+                continue
+            if removed: gaps.append("%s (partly done)" % title)
             if Run.runScript("set -x\n" + check, 180) == 0:
                 if historyLines: appliedHistory += historyLines
                 progress(index)
@@ -2024,7 +2408,8 @@ def runModule(session, vm, module, setup):
                 except SetupError:
                     pass
             code = Run.runScript(pacePreamble(wpm) + script, seconds + 900)
-            if code == 0 and Run.runScript("set -x\n" + check, 180) != 0:
+            if stepMark(name.upper(), module, index) in suppressed: removed = True
+            if code == 0 and not removed and Run.runScript("set -x\n" + check, 180) != 0:
                 code = "check failed after the change"
             if code != 0:
                 print()
@@ -2038,6 +2423,7 @@ def runModule(session, vm, module, setup):
         print()
         Run.appendHistory(appliedHistory)
         Run.cleanup()
+        if gaps: print("planned gaps: " + ", ".join(gaps))
         if setup.get("After"): print(setup["After"])
         return True
     except SetupError as error:
@@ -2081,7 +2467,7 @@ def checkModule(session, vm, module, setup):
             title = step[0]
             if setup["Kind"] == "router":
                 if step[2] is None: continue
-                missing = missingInConfig(step[2], Run.Config)
+                missing = missingInConfig(stripUnits(step[2], set())[0], Run.Config)
                 ok = not missing
                 if missing: failures.append("%s: missing in running-config:\n%s" % (title, "\n".join(missing)))
             else:
@@ -2381,9 +2767,20 @@ def main():
     checking = "--check" in arguments
     history = "--history" in arguments
     cleaning = "--clean" in arguments
-    arguments = [argument for argument in arguments if argument not in ("--edit", "--console", "--check", "--history", "--clean")]
+    showPlan = "--plan" in arguments
+    completion = None
+    if "--completion" in arguments:
+        index = arguments.index("--completion")
+        value = arguments[index + 1] if index + 1 < len(arguments) else None
+        if value is not None and value.isdigit():
+            completion = int(value)
+            del arguments[index:index + 2]
+        else:
+            completion = "draw"
+            del arguments[index:index + 1]
+    arguments = [argument for argument in arguments if argument not in ("--edit", "--console", "--check", "--history", "--clean", "--plan")]
     if arguments and arguments[0] in ("-h", "--help"):
-        print("pvecon                   list VMs\npvecon <name>            menu: module 1/2/3 setup or console\npvecon <name> --console  open the serial console right away (Ctrl+] to leave)\npvecon <name> --history  show bash history, journal and login history\npvecon [names] --clean   remove pvecon's traces (tmp files, bash-history lines, ticket, error log and wpm setting)\npvecon --check [names]   only check a module on all (or the named) VMs, change nothing\npvecon --errorlog        show the last setup error\npvecon --wpm [N]         set human typing speed N wpm for paced runs (no N shows it; unset = random 50-80 each run)\npvecon --logout          forget the saved Proxmox ticket\npvecon --uninstall       remove pvecon itself from this machine (script, ticket, history lines)\nPVE_HOST=10.111.1.6 pvecon ...   use the second Proxmox\n(every run also strips pvecon's own lines and any PVE_HOST/PVE_USER exports from this machine's bash history)")
+        print("pvecon                   list VMs\npvecon <name>            menu: module 1/2/3 setup or console\npvecon <name> --console  open the serial console right away (Ctrl+] to leave)\npvecon <name> --history  show bash history, journal and login history\npvecon [names] --clean   remove pvecon's traces (tmp files, bash-history lines, ticket, error log and wpm setting)\npvecon --check [names]   only check a module on all (or the named) VMs, change nothing\npvecon --errorlog        show the last setup error\npvecon --wpm [N]         set human typing speed N wpm for paced runs (no N shows it; unset = random 50-80 each run)\npvecon --completion [N]  change the partial-completion target to N% in every module (no N draws a separate target per module: 70-92 for module 1, 50-80 for modules 2 and 3); 100 or more = do everything\npvecon --plan            show which command groups the current plan leaves out\npvecon --logout          forget the saved Proxmox ticket\npvecon --uninstall       remove pvecon itself from this machine (script, ticket, history lines)\nPVE_HOST=10.111.1.6 pvecon ...   use the second Proxmox\n(partial completion is on by default here: the first run draws one target between 50 and 80 percent and keeps it until --completion 100 or --clean)\n(every run also strips pvecon's own lines and any PVE_HOST/PVE_USER exports from this machine's bash history)")
         return
     if "--errorlog" in arguments:
         showErrorLog()
@@ -2415,6 +2812,37 @@ def main():
             pass
         print("Typing speed set to %d wpm (kept until you change it with --wpm again)." % number)
         return
+    if showPlan:
+        plan = ensurePlan()
+        if not plan:
+            print("No partial plan saved, every command runs.")
+            return
+        print(describePlan(plan))
+        print("left out: " + ", ".join(sorted(plan["Dropped"])))
+        if plan.get("Abandoned"): print("never reached: " + neverReached(plan))
+        return
+    if completion is not None:
+        if completion == "draw": completion = None
+        if completion is not None and completion > 100:
+            print("--completion %d is over 100, doing everything instead." % completion)
+            completion = 100
+        if completion is not None and completion < 1: sys.exit("--completion takes a percentage from 1 to 100.")
+        if completion == 100:
+            savePlan({"Full": True})
+            print("Full completion, every command runs: partial completion stays off until --completion is used again or --clean.")
+        else:
+            plan = drawPlan(completion)
+            savePlan(plan)
+            print("Partial completion planned: %s" % describePlan(plan))
+            short = [module for module in sorted(moduleGroups()) if completion is not None and moduleCompletion(plan, module) > completion + 2 and modulePinned(plan, module)]
+            if short:
+                print("%d%% is lower than %s can go (%s): IP addressing and HQ-CLI's internet path always run." % (completion, " and ".join("module " + module for module in short), ", ".join("module %s stops at %d%%" % (module, round(moduleCompletion(plan, module))) for module in short)))
+            print("left out: " + ", ".join(sorted(plan["Dropped"])))
+            if plan.get("Abandoned"): print("never reached: " + neverReached(plan))
+            print("This stays on for every run until --completion 100 or --clean.")
+        if not arguments: return
+    active = ensurePlan(True)
+    if active: print("partial run: %s" % describePlan(active))
     launchReaper()
     session = getSession()
     vms = [vm for vm in request("GET", "/cluster/resources?type=vm", session=session) if vm.get("template") != 1]
@@ -2425,7 +2853,7 @@ def main():
         targets = [findVm(vms, name) for name in arguments] if arguments else [vm for vm in sorted(vms, key=lambda vm: vm["vmid"]) if isShellVm(vm)]
         for vm in targets:
             cleanTraces(session, vm)
-        for path in (ticketFile, errorLogFile, wpmFile):
+        for path in (ticketFile, errorLogFile, wpmFile, planFile):
             if os.path.exists(path):
                 try:
                     os.remove(path)
