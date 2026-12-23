@@ -2408,9 +2408,15 @@ def runModule(session, vm, module, setup):
                 except SetupError:
                     pass
             code = Run.runScript(pacePreamble(wpm) + script, seconds + 900)
-            if stepMark(name.upper(), module, index) in suppressed: removed = True
+            softStep = stepMark(name.upper(), module, index) in suppressed
+            if softStep: removed = True
             if code == 0 and not removed and Run.runScript("set -x\n" + check, 180) != 0:
                 code = "check failed after the change"
+            if code != 0 and softStep:
+                gaps.append("%s (configured, not working)" % title)
+                if historyLines: appliedHistory += historyLines
+                progress(index)
+                continue
             if code != 0:
                 print()
                 writeErrorLog(name, module, title, code, Run.output())
@@ -2547,6 +2553,7 @@ def uninstall():
     print("  ticket:    %s" % ticketFile)
     print("  error log: %s" % errorLogFile)
     print("  wpm setting: %s" % wpmFile)
+    print("  saved plan: %s" % planFile)
     print("  and pvecon lines from the bash history of root and every /home user.")
     print("At the end this shell is closed (you log in again) so 'pvecon --uninstall' is never saved to history.")
     if input("Remove it? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -2566,7 +2573,7 @@ def uninstall():
             with open(path, "w") as File:
                 File.write("\n".join(kept))
             removed.append("%s (%d pvecon line(s))" % (path, len(lines) - len(kept)))
-    traces = [ticketFile, errorLogFile, wpmFile] + localTempTraces
+    traces = [ticketFile, errorLogFile, wpmFile, planFile] + localTempTraces
     cache = os.path.join(os.path.dirname(script), "__pycache__")
     if os.path.isdir(cache):
         import shutil
