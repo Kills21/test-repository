@@ -2556,8 +2556,9 @@ def editVm(session, vm):
         return
     if setup["Kind"] == "manual":
         print(setup["Message"])
-        return
-    runModule(session, vm, choice, setup)
+    else:
+        runModule(session, vm, choice, setup)
+    print("\nDon't forget about  pvecon --uninstall")
 
 
 def showErrorLog():
