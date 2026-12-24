@@ -2282,7 +2282,9 @@ def ensurePlan(announce=False):
     if plan is not None: return plan
     if not autoCompletion or planIsFull(): return None
     low, high = autoCompletionRange
-    plan = drawPlan(random.randint(low, high))
+    for attempt in range(60):
+        plan = drawPlan(random.randint(low, high))
+        if all(low <= moduleCompletion(plan, module) <= high for module in moduleGroups()): break
     savePlan(plan)
     if announce: print("partial plan drawn for this stand (%d%% target)" % plan.get("Target", 0))
     return plan
