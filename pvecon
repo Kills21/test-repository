@@ -2003,6 +2003,20 @@ stepNeeds = {
 
 # A step that still runs, but whose result cannot verify when its prerequisite is missing:
 # the change is made and the post-change check is not held against it.
+reachMinimumSeconds = 600
+installPattern = re.compile(r"aptInstall|apt-get +install|apt-get +update")
+networkConfigPattern = re.compile(r"nmcli|ipv4address|ipv4route|/etc/net/ifaces|systemctl restart network")
+reachScript = """gw=$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')
+if [ -z "$gw" ]; then echo "no default route"; exit 1; fi
+if command -v ping >/dev/null 2>&1 && ! ping -c 1 -W 2 "$gw" >/dev/null 2>&1; then echo "gateway $gw does not answer"; exit 1; fi
+exit 0
+"""
+
+
+def needsReach(script, seconds):
+    return seconds >= reachMinimumSeconds and installPattern.search(script) and not networkConfigPattern.search(script)
+
+
 stepSoftNeeds = {
     ("HQ-SRV", "2", "NTP client"): ["unit:ispChronyServer"],
     ("BR-SRV", "2", "NTP client"): ["unit:ispChronyServer"],
@@ -2394,6 +2408,15 @@ def runModule(session, vm, module, setup):
                 if historyLines: appliedHistory += historyLines
                 progress(index)
                 continue
+            if needsReach(script, seconds) and Run.runScript(reachScript, 90) != 0:
+                print()
+                reason = [line for line in Run.output().strip().split("\n") if line.strip()]
+                reason = reason[-1].strip() if reason else "no route out"
+                writeErrorLog(name, module, title, "cannot reach the package mirror: " + reason, Run.output())
+                Run.appendHistory(appliedHistory)
+                Run.cleanup()
+                print("%s has no way out to the package mirror (%s), so '%s' would sit for %d minutes before failing. Check that the VM holding that gateway is running and has module 1 done, then run this module again." % (name, reason, title, (seconds + 900) // 60))
+                return False
             for key, prompt in setup.get("Ask", {}).items():
                 marker = "@@%s@@" % key
                 if marker not in script: continue
